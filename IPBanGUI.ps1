@@ -67,12 +67,25 @@ try {
 # ------------------------------------------------------------------------------
 # Глобальні змінні та стан
 # ------------------------------------------------------------------------------
-$script:AppVersion = "v2.2.5"
+$script:AppVersion = "v2.3.0"
 $script:DefaultInstallPath = "C:\Program Files\IPBan"
 $script:CurrentInstallPath = $script:DefaultInstallPath
 $script:ServiceName = "IPBan"
 $script:LocalZipBackup = $null
 $script:AppContext = $null
+
+function Enable-SafeTls {
+    $proto = [System.Net.SecurityProtocolType]::Tls12
+    try {
+        $tls13 = [Enum]::Parse([System.Net.SecurityProtocolType], "Tls13")
+        $proto = $proto -bor $tls13
+    } catch {}
+    try {
+        [System.Net.ServicePointManager]::SecurityProtocol = $proto
+    } catch {
+        try { [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 } catch {}
+    }
+}
 
 # Визначення режиму запуску (у системний трей за замовчуванням чи у вікно)
 $regStartInTray = 1
@@ -98,6 +111,18 @@ $script:IsExiting = $false
 $script:ManualBanTimes = @{}
 $script:CurrentBanTimeSetting = "01:00:00:00"
 $script:ReportedAbuseIPs = New-Object 'System.Collections.Generic.HashSet[string]'
+$script:CachedBanTimesMap = @{}
+$script:GeoIPFailCounts = @{}
+$script:GeoIPConsecutiveFails = 0
+$script:GeoIPAsyncPowerShell = $null
+$script:GeoIPAsyncHandle = $null
+$script:UpdateAsyncPowerShell = $null
+$script:UpdateAsyncHandle = $null
+$script:UpdateAsyncPollTimer = $null
+$script:UpdateAsyncSilent = $true
+$script:LastDbWriteUtc = [DateTime]::MinValue
+$script:LastLogWriteUtc = [DateTime]::MinValue
+$script:TrayTickCounter = 0
 
 function Send-AbuseIPDBReport([string]$ip, [string]$comment = "Brute-force attack detected by IPBan") {
     try {
@@ -108,18 +133,45 @@ function Send-AbuseIPDBReport([string]$ip, [string]$comment = "Brute-force attac
         if (-not $ip -or $script:ReportedAbuseIPs.Contains($ip)) { return }
 
         [void]$script:ReportedAbuseIPs.Add($ip)
+        $apiKey = $p.ApiKey.Trim()
 
-        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls13
-        $headers = @{
-            "Key" = $p.ApiKey.Trim()
-            "Accept" = "application/json"
-        }
-        $body = @{
-            ip = $ip
-            categories = "18,22" # 18: Brute-Force, 22: SSH/RDP/Server exploit
-            comment = $comment
-        }
-        Invoke-RestMethod -Uri "https://api.abuseipdb.com/api/v2/report" -Method Post -Headers $headers -Body $body -TimeoutSec 10 -ErrorAction SilentlyContinue | Out-Null
+        # Асинхронне відправлення у фоні без блокування UI
+        $psBg = [powershell]::Create()
+        [void]$psBg.AddScript({
+            param($targetIp, $key, $msg)
+            try {
+                $proto = [System.Net.SecurityProtocolType]::Tls12
+                try { $proto = $proto -bor ([Enum]::Parse([System.Net.SecurityProtocolType], "Tls13")) } catch {}
+                [System.Net.ServicePointManager]::SecurityProtocol = $proto
+                $headers = @{
+                    "Key"    = $key
+                    "Accept" = "application/json"
+                }
+                $body = @{
+                    ip         = $targetIp
+                    categories = "18,22"
+                    comment    = $msg
+                }
+                Invoke-RestMethod -Uri "https://api.abuseipdb.com/api/v2/report" -Method Post -Headers $headers -Body $body -TimeoutSec 10 -ErrorAction SilentlyContinue | Out-Null
+            } catch {}
+        }).AddArgument($ip).AddArgument($apiKey).AddArgument($comment)
+        $handle = $psBg.BeginInvoke()
+        # Реєструємо прибирання завершеного об'єкта через ThreadPool
+        [System.Threading.ThreadPool]::RegisterWaitForSingleObject(
+            $handle.AsyncWaitHandle,
+            {
+                param($state, $timedOut)
+                try {
+                    if ($state.Handle -and $state.PS) {
+                        try { $state.PS.EndInvoke($state.Handle) } catch {}
+                        $state.PS.Dispose()
+                    }
+                } catch {}
+            },
+            @{ PS = $psBg; Handle = $handle },
+            15000,
+            $true
+        ) | Out-Null
     } catch {}
 }
 
@@ -381,6 +433,135 @@ $script:I18N = @{
         "StatusInstallWeb" = "Завантаження та встановлення IPBan з GitHub..."
         "StatusRulesLoading" = "Завантаження правил брандмауера IPBan..."
         "StatusRulesRefreshed" = "Правила оновлено. Локальних блокувань: {0} | Білий список: {1} | Чорний список: {2}"
+        "MsgErrorTitle" = "Помилка"
+        "MsgInfoTitle" = "Інформація"
+        "MsgWarnTitle" = "Увага"
+        "MsgSuccessTitle" = "Успіх"
+        "MsgConfirmTitle" = "Підтвердження"
+        "MsgAddedTitle" = "Додано"
+        "MsgSavedTitle" = "Збережено"
+        "BtnOk" = "ОК"
+        "BtnCancel" = "Скасувати"
+        "TrayTipAlert" = "IPBan: ⚠ УВАГА! Нове блокування / загроза!"
+        "TrayTipRunning" = "IPBan: Захист активний | Заблоковано: {0} IP"
+        "TrayTipStopped" = "IPBan: Службу зупинено!"
+        "TrayTipNotInstalled" = "IPBan: Служба не встановлена"
+        "TrayMenuRunning" = "Статус: 🟢 Працює (Running)"
+        "TrayMenuStopped" = "Статус: 🔴 Зупинено (Stopped)"
+        "TrayMenuNotInstalled" = "Статус: ⚪ Не встановлено"
+        "TrayMenuBanned" = "Заблоковано в брандмауері: {0} IP"
+        "TrayBalloonAlert" = "УВАГА: Заблоковано нових IP-адрес: +{0}! (Загалом: {1})"
+        "TrayBalloonMinimized" = "Програму згорнуто у системний трей. Клікніть значок для відновлення."
+        "AlertNewBans" = "IPBan заблокував нових адрес: +{0}! (Локально: {1})"
+        "StatusRulesError" = "Помилка завантаження правил: {0}"
+        "StatsUpdatedAt" = "Оновлено о {0}"
+        "BanTimePresets" = @(
+            "01:00:00:00 (1 доба)",
+            "03:00:00:00 (3 доби)",
+            "07:00:00:00 (1 тиждень)",
+            "30:00:00:00 (30 днів)",
+            "00:01:00:00 (1 година)",
+            "00:00:00:00 (Назавжди)"
+        )
+        "AbuseGetKeyLink" = "Отримати безкоштовний ключ на abuseipdb.com"
+        "AbuseStatusReady" = "Готово до синхронізації"
+        "AbusePerfHint" = "⚠ Примітка: додавання >500–1000 хмарних IP у Брандмауер Windows (BFE) може суттєво навантажувати CPU. Для стабільної роботи рекомендуємо залишати лише локальні блокування."
+        "BtnClearBlacklist" = "🧹 Очистити Blacklist + Firewall"
+        "GbWhitelistFmt" = "Білий список (Whitelist) — {0} IP"
+        "GbBlacklistFmt" = "Чорний список (Blacklist) — {0} IP"
+        "ConfirmClearBlackTitle" = "Очищення Чорного списку"
+        "ConfirmClearBlackMsg" = "Очистити весь Чорний список (Blacklist), видалити зовнішні BlacklistUrl з конфігурації та прибрати правила IPBan_Blacklist із Брандмауера Windows?`n`nЛокально заблоковані IP та Білий список залишаться без змін."
+        "MsgBlackCleared" = "Чорний список успішно очищено, а правила IPBan_Blacklist видалено з Брандмауера!"
+        "ActionLabelAllow" = "⚪ Дозволено (Whitelist)"
+        "ActionLabelBlacklist" = "🏴 Чорний список (Blacklist)"
+        "ActionLabelBlock" = "⛔ Локальне блокування"
+        "LogonLocalProcess" = "Локальний процес"
+        "LogonInteractive" = "Interactive (Локально)"
+        "LogonNetwork" = "Network (Мережа/SMB)"
+        "LogonRDP" = "RemoteDesktop (RDP)"
+        "LogonOtherType" = "Тип {0}"
+        "MsgBrowserOpenErr" = "Не вдалося відкрити браузер: {0}"
+        "MsgSvcStartErr" = "Не вдалося запустити службу: {0}"
+        "MsgSvcStopErr" = "Не вдалося зупинити службу: {0}"
+        "MsgSvcRestartErr" = "Помилка перезапуску служби: {0}"
+        "MsgConfigReadErr" = "Помилка читання конфігурації: {0}"
+        "MsgConfigDirErr" = "Не вдалося створити папку: {0}`n{1}"
+        "MsgConfigSavedPrompt" = "Налаштування збережено у файл:`n{0}`n`nБажаєте перезапустити службу IPBan зараз, щоб застосувати зміни?"
+        "MsgConfigSaveErr" = "Помилка збереження файлу конфігурації: {0}"
+        "MsgBrowsePathTitle" = "Виберіть папку встановлення IPBan"
+        "MsgDirNotFound" = "Папка не існує: {0}"
+        "MsgCfgNotFound" = "Файл конфігурації не існує: {0}"
+        "MsgSelectRowsUnban" = "Оберіть один або декілька рядків з IP для розблокування."
+        "MsgWhitelistSelectedInfo" = "Обрані IP ({0}) знаходяться у Білому списку (дозволено), а не в блокуванні!`n`nЩоб прибрати адресу з білого списку, перейдіть на вкладку «Білий / Чорний списки»."
+        "MsgConfirmUnbanTitle" = "Підтвердження розблокування"
+        "MsgConfirmUnbanBody" = "Ви впевнені, що хочете розблокувати наступні IP ({0}):`n`n{1}"
+        "MsgUnbanSent" = "Запит на розблокування відправлено до IPBan та брандмауера!"
+        "ManualBanTitle" = "Ручне блокування IP-адреси"
+        "ManualBanPrompt" = "Введіть IP-адресу або CIDR-підмережу для негайного блокування:"
+        "ManualBanBtn" = "Заблокувати"
+        "ManualBanInvalid" = "Некоректний формат IP-адреси або CIDR: {0}`nПриклад: 203.0.113.5 або 203.0.113.0/24"
+        "ManualBanProtected" = "Неможливо заблокувати системну або локальну петлеву адресу ({0})!"
+        "ManualBanSelfWarn" = "УВАГА! Адреса {0} належить цьому комп'ютеру/серверу! Ви дійсно хочете її заблокувати? Це може розірвати ваше підключення!"
+        "ManualBanFwErr" = "Помилка додавання блокування у Firewall: {0}"
+        "ConfirmUnbanAllTitle" = "Очищення локальних блокувань"
+        "ConfirmUnbanAllBody" = "УВАГА! Ви дійсно хочете розблокувати ВСІ локально заблоковані IP-адреси у правилах IPBan?`n`nПравила Білого списку (Whitelist) та Чорного списку (Blacklist) НЕ будуть видалені."
+        "MsgUnbanAllDone" = "Всі локальні правила блокування успішно очищено!"
+        "MsgUnbanAllErr" = "Помилка очищення: {0}"
+        "ExportTitle" = "Експорт завершено"
+        "ExportSuccess" = "Список успішно збережено у файл!`n{0}"
+        "ExportError" = "Помилка експорту: {0}"
+        "MsgWhitelistAdded" = "IP-адресу {0} додано до вкладки «Білий список». Не забудьте натиснути «Зберегти» на вкладці списків!"
+        "MsgWhitelistExists" = "IP {0} вже присутня у білому списку."
+        "AbuseNeedKeyTitle" = "Потрібен API Ключ"
+        "AbuseNeedKeyMsg" = "Введіть API Ключ AbuseIPDB для завантаження бази.`nКлюч можна отримати безкоштовно на https://www.abuseipdb.com/account/api"
+        "AbuseDownloading" = "⏳ Завантаження чорного списку з AbuseIPDB..."
+        "AbuseDownloadedFmt" = "✅ Отримано: {0} IP (Нових додано: {1})"
+        "AbuseEmptyResp" = "⚠️ Відповідь не містить IP-адрес"
+        "AbuseEmptyMsg" = "Сервер AbuseIPDB повернув порожній список. Перевірте ключ або налаштування."
+        "AbuseErrorStatus" = "❌ Помилка запиту"
+        "AbuseSyncPromptTitle" = "AbuseIPDB Синхронізація"
+        "AbuseSyncPromptMsg" = "Успішно завантажено {0} активних шкідливих IP-адрес із AbuseIPDB (Confidence: {1}%+)`n`nНових адрес додано у Чорний список: {2}.`n`nБажаєте зберегти оновлений чорний список у конфігурацію та застосувати блокування зараз?"
+        "AbuseApiErrTitle" = "Помилка API"
+        "AbuseApiErrMsg" = "Помилка звернення до API AbuseIPDB:`n{0}"
+        "BakRestoreConfirm" = "Відновити конфігурацію з {0} ?"
+        "BakRestoreSuccess" = "Конфігурацію відновлено з бекапу!"
+        "BakNotFound" = "Резервної копії не знайдено: {0}"
+        "MsgLocalIPAdded" = "Локальну IP ({0}) додано до списку!"
+        "MsgLocalIPErr" = "Помилка отримання IP: {0}"
+        "MsgPublicIPAdded" = "Зовнішню публічну IP ({0}) додано до Whitelist!"
+        "MsgPublicIPExists" = "Зовнішня IP ({0}) вже присутня у списку."
+        "MsgPublicIPErr" = "Не вдалося автоматично визначити зовнішню IP: {0}"
+        "ConfirmClearLogTitle" = "Очищення логу"
+        "ConfirmClearLogMsg" = "Ви дійсно хочете очистити logfile.txt?"
+        "MsgLogClearErr" = "Не вдалося очистити лог: {0}"
+        "MsgAuditEnabled" = "Аудит успішних та невдалих спроб входу успішно увімкнено!"
+        "MsgAuditErr" = "Помилка налаштування аудиту: {0}`nПереконайтеся, що програму запущено з правами адміністратора."
+        "ZipFilter" = "IPBan Zip Архів (*.zip)|*.zip|Всі файли (*.*)|*.*"
+        "ZipTitle" = "Оберіть архів інсталятора IPBan"
+        "ZipTitleInstall" = "Оберіть архів інсталятора IPBan для встановлення"
+        "ConfirmInstallLocalTitle" = "Підтвердження інсталяції"
+        "ConfirmInstallLocalMsg" = "Встановити IPBan з архіву:`n`"{0}`"`nу папку:`n`"{1}`"?`n`nБуде налаштовано службу IPBan та аудит Windows."
+        "MsgInstallDoneTitle" = "Інсталяція завершена"
+        "MsgInstallDoneMsg" = "IPBan успішно встановлено та запущено як службу Windows!"
+        "MsgInstallErr" = "Помилка під час встановлення: {0}"
+        "InstallWebTitle" = "Встановлення IPBan з GitHub"
+        "ConfirmInstallWebMsg" = "Завантажити найновішу версію IPBan з офіційного GitHub та встановити у папку:`n`"{0}`"?`n`nБуде завантажено інсталяційний архів, налаштовано службу Windows та активовано аудит невдалих спроб входу."
+        "InstallWebFetching" = "Отримання інформації про реліз з GitHub..."
+        "InstallWebConnecting" = "З'єднання з сервером GitHub..."
+        "InstallWebDownloading" = "Завантаження IPBan v{0}..."
+        "InstallWebPrep" = "Підготовка до завантаження {0}..."
+        "InstallWebProgress" = "Завантажено: {0} MB з {1} MB ({2}%)"
+        "InstallWebRegistering" = "Встановлення та реєстрація служби IPBan..."
+        "InstallWebDoneMsg" = "IPBan v{0} успішно завантажено та встановлено у:`n{1}`n`nСлужбу запущено, аудит безпеки активовано!"
+        "InstallWebErrTitle" = "Помилка встановлення"
+        "InstallWebErrMsg" = "Помилка під час завантаження або встановлення IPBan:`n{0}`n`nПеревірте інтернет-з'єднання та запуск програми від імені адміністратора."
+        "ConfirmUninstallSvcTitle" = "Видалення IPBan"
+        "ConfirmUninstallSvcMsg" = "УВАГА! Ви дійсно бажаєте зупинити та видалити службу IPBan?"
+        "MsgUninstallSvcDoneTitle" = "Видалено"
+        "MsgUninstallSvcDone" = "Службу IPBan видалено із системи."
+        "MsgUninstallSvcErr" = "Помилка видалення служби: {0}"
+        "UpdateErrorTitle" = "Помилка оновлення"
+        "UpdateErrorMsg" = "Не вдалося перевірити оновлення на GitHub:`n{0}"
     }
     "EN" = @{
         "AppTitle" = "IPBan Manager & Control Center"
@@ -558,6 +739,135 @@ $script:I18N = @{
         "StatusInstallWeb" = "Downloading and installing IPBan from GitHub..."
         "StatusRulesLoading" = "Loading IPBan firewall rules..."
         "StatusRulesRefreshed" = "Rules refreshed. Local bans: {0} | Whitelist: {1} | Blacklist: {2}"
+        "MsgErrorTitle" = "Error"
+        "MsgInfoTitle" = "Information"
+        "MsgWarnTitle" = "Warning"
+        "MsgSuccessTitle" = "Success"
+        "MsgConfirmTitle" = "Confirmation"
+        "MsgAddedTitle" = "Added"
+        "MsgSavedTitle" = "Saved"
+        "BtnOk" = "OK"
+        "BtnCancel" = "Cancel"
+        "TrayTipAlert" = "IPBan: ⚠ WARNING! New ban / threat!"
+        "TrayTipRunning" = "IPBan: Protection active | Banned: {0} IP"
+        "TrayTipStopped" = "IPBan: Service stopped!"
+        "TrayTipNotInstalled" = "IPBan: Service not installed"
+        "TrayMenuRunning" = "Status: 🟢 Running"
+        "TrayMenuStopped" = "Status: 🔴 Stopped"
+        "TrayMenuNotInstalled" = "Status: ⚪ Not Installed"
+        "TrayMenuBanned" = "Blocked in firewall: {0} IPs"
+        "TrayBalloonAlert" = "WARNING: New IP addresses banned: +{0}! (Total: {1})"
+        "TrayBalloonMinimized" = "Application minimized to system tray. Click the icon to restore."
+        "AlertNewBans" = "IPBan banned new IP addresses: +{0}! (Local total: {1})"
+        "StatusRulesError" = "Error loading rules: {0}"
+        "StatsUpdatedAt" = "Updated at {0}"
+        "BanTimePresets" = @(
+            "01:00:00:00 (1 day)",
+            "03:00:00:00 (3 days)",
+            "07:00:00:00 (1 week)",
+            "30:00:00:00 (30 days)",
+            "00:01:00:00 (1 hour)",
+            "00:00:00:00 (Permanent)"
+        )
+        "AbuseGetKeyLink" = "Get free API key at abuseipdb.com"
+        "AbuseStatusReady" = "Ready to sync"
+        "AbusePerfHint" = "⚠ Note: Adding >500–1000 cloud IPs to Windows Firewall (BFE) can significantly increase CPU usage. Local bans only are recommended for best performance."
+        "BtnClearBlacklist" = "🧹 Clear Blacklist + Firewall"
+        "GbWhitelistFmt" = "Whitelist (Never ban) — {0} IP"
+        "GbBlacklistFmt" = "Blacklist (Permanently block) — {0} IP"
+        "ConfirmClearBlackTitle" = "Clear Blacklist"
+        "ConfirmClearBlackMsg" = "Clear the entire Blacklist, remove external BlacklistUrl from configuration, and delete IPBan_Blacklist rules from Windows Firewall?`n`nLocal bans and Whitelist will remain intact."
+        "MsgBlackCleared" = "Blacklist has been cleared and IPBan_Blacklist firewall rules have been removed!"
+        "ActionLabelAllow" = "⚪ Allowed (Whitelist)"
+        "ActionLabelBlacklist" = "🏴 Blacklist"
+        "ActionLabelBlock" = "⛔ Local Ban"
+        "LogonLocalProcess" = "Local process"
+        "LogonInteractive" = "Interactive (Local)"
+        "LogonNetwork" = "Network (SMB)"
+        "LogonRDP" = "RemoteDesktop (RDP)"
+        "LogonOtherType" = "Type {0}"
+        "MsgBrowserOpenErr" = "Failed to open browser: {0}"
+        "MsgSvcStartErr" = "Failed to start service: {0}"
+        "MsgSvcStopErr" = "Failed to stop service: {0}"
+        "MsgSvcRestartErr" = "Failed to restart service: {0}"
+        "MsgConfigReadErr" = "Error reading configuration: {0}"
+        "MsgConfigDirErr" = "Failed to create directory: {0}`n{1}"
+        "MsgConfigSavedPrompt" = "Settings saved to:`n{0}`n`nWould you like to restart the IPBan service now to apply changes?"
+        "MsgConfigSaveErr" = "Error saving configuration file: {0}"
+        "MsgBrowsePathTitle" = "Select IPBan installation directory"
+        "MsgDirNotFound" = "Directory does not exist: {0}"
+        "MsgCfgNotFound" = "Configuration file does not exist: {0}"
+        "MsgSelectRowsUnban" = "Select one or more IP rows to unban."
+        "MsgWhitelistSelectedInfo" = "Selected IPs ({0}) are in the Whitelist (allowed), not banned!`n`nTo remove an address from the whitelist, go to the 'White / Black Lists' tab."
+        "MsgConfirmUnbanTitle" = "Confirm Unban"
+        "MsgConfirmUnbanBody" = "Are you sure you want to unban the following IP addresses ({0}):`n`n{1}"
+        "MsgUnbanSent" = "Unban request sent to IPBan and Windows Firewall!"
+        "ManualBanTitle" = "Manual IP Address Ban"
+        "ManualBanPrompt" = "Enter an IP address or CIDR subnet to block immediately:"
+        "ManualBanBtn" = "Block IP"
+        "ManualBanInvalid" = "Invalid IP address or CIDR format: {0}`nExample: 203.0.113.5 or 203.0.113.0/24"
+        "ManualBanProtected" = "Cannot block loopback or reserved system address ({0})!"
+        "ManualBanSelfWarn" = "WARNING! Address {0} belongs to this computer/server! Are you sure you want to block it? This may drop your active connection!"
+        "ManualBanFwErr" = "Error adding block to Firewall: {0}"
+        "ConfirmUnbanAllTitle" = "Clear Local Bans"
+        "ConfirmUnbanAllBody" = "WARNING! Are you sure you want to unban ALL locally blocked IP addresses in IPBan rules?`n`nWhitelist and Blacklist rules will NOT be affected."
+        "MsgUnbanAllDone" = "All local block rules have been successfully cleared!"
+        "MsgUnbanAllErr" = "Error clearing rules: {0}"
+        "ExportTitle" = "Export Completed"
+        "ExportSuccess" = "List successfully saved to file!`n{0}"
+        "ExportError" = "Export error: {0}"
+        "MsgWhitelistAdded" = "IP address {0} added to the 'Whitelist' tab. Remember to click 'Save' on the lists tab!"
+        "MsgWhitelistExists" = "IP {0} is already in the whitelist."
+        "AbuseNeedKeyTitle" = "API Key Required"
+        "AbuseNeedKeyMsg" = "Enter your AbuseIPDB API Key to download the threat list.`nYou can get a free key at https://www.abuseipdb.com/account/api"
+        "AbuseDownloading" = "⏳ Downloading blacklist from AbuseIPDB..."
+        "AbuseDownloadedFmt" = "✅ Downloaded: {0} IPs (Newly added: {1})"
+        "AbuseEmptyResp" = "⚠️ Response contains no IP addresses"
+        "AbuseEmptyMsg" = "AbuseIPDB returned an empty list. Check your API key or filters."
+        "AbuseErrorStatus" = "❌ Request error"
+        "AbuseSyncPromptTitle" = "AbuseIPDB Sync"
+        "AbuseSyncPromptMsg" = "Successfully downloaded {0} malicious IP addresses from AbuseIPDB (Confidence: {1}%+)`n`nNew addresses added to Blacklist: {2}.`n`nWould you like to save the updated Blacklist to config and apply rules now?"
+        "AbuseApiErrTitle" = "API Error"
+        "AbuseApiErrMsg" = "Error querying AbuseIPDB API:`n{0}"
+        "BakRestoreConfirm" = "Restore configuration from {0}?"
+        "BakRestoreSuccess" = "Configuration restored from backup!"
+        "BakNotFound" = "Backup file not found: {0}"
+        "MsgLocalIPAdded" = "Local IP ({0}) added to whitelist!"
+        "MsgLocalIPErr" = "Error retrieving IP: {0}"
+        "MsgPublicIPAdded" = "Public WAN IP ({0}) added to Whitelist!"
+        "MsgPublicIPExists" = "Public IP ({0}) is already in the list."
+        "MsgPublicIPErr" = "Failed to automatically detect public IP: {0}"
+        "ConfirmClearLogTitle" = "Clear Log"
+        "ConfirmClearLogMsg" = "Are you sure you want to clear logfile.txt?"
+        "MsgLogClearErr" = "Failed to clear log file: {0}"
+        "MsgAuditEnabled" = "Windows logon success & failure auditing has been enabled!"
+        "MsgAuditErr" = "Error configuring audit policy: {0}`nMake sure the application is running as Administrator."
+        "ZipFilter" = "IPBan Zip Archive (*.zip)|*.zip|All files (*.*)|*.*"
+        "ZipTitle" = "Select IPBan Installer Archive"
+        "ZipTitleInstall" = "Select IPBan Installer Archive to Install"
+        "ConfirmInstallLocalTitle" = "Confirm Installation"
+        "ConfirmInstallLocalMsg" = "Install IPBan from archive:`n`"{0}`"`ninto folder:`n`"{1}`"?`n`nThe IPBan service and Windows Audit Policy will be configured."
+        "MsgInstallDoneTitle" = "Installation Complete"
+        "MsgInstallDoneMsg" = "IPBan has been successfully installed and started as a Windows Service!"
+        "MsgInstallErr" = "Installation error: {0}"
+        "InstallWebTitle" = "Install IPBan from GitHub"
+        "ConfirmInstallWebMsg" = "Download the latest IPBan release from official GitHub and install to:`n`"{0}`"?`n`nThis will download the archive, register the Windows Service, and enable failed login auditing."
+        "InstallWebFetching" = "Fetching release information from GitHub..."
+        "InstallWebConnecting" = "Connecting to GitHub server..."
+        "InstallWebDownloading" = "Downloading IPBan v{0}..."
+        "InstallWebPrep" = "Preparing to download {0}..."
+        "InstallWebProgress" = "Downloaded: {0} MB of {1} MB ({2}%)"
+        "InstallWebRegistering" = "Installing and registering IPBan service..."
+        "InstallWebDoneMsg" = "IPBan v{0} successfully downloaded and installed to:`n{1}`n`nService started and security audit enabled!"
+        "InstallWebErrTitle" = "Installation Error"
+        "InstallWebErrMsg" = "Failed to download or install IPBan:`n{0}`n`nVerify internet connection and administrator privileges."
+        "ConfirmUninstallSvcTitle" = "Remove IPBan"
+        "ConfirmUninstallSvcMsg" = "WARNING! Are you sure you want to stop and remove the IPBan Windows service?"
+        "MsgUninstallSvcDoneTitle" = "Removed"
+        "MsgUninstallSvcDone" = "IPBan service has been removed from the system."
+        "MsgUninstallSvcErr" = "Error removing service: {0}"
+        "UpdateErrorTitle" = "Update Error"
+        "UpdateErrorMsg" = "Failed to check for updates on GitHub:`n{0}"
     }
 }
 
@@ -702,7 +1012,9 @@ function Set-SmoothButton {
                     $path.AddArc(($r.Right - $d), ($r.Bottom - $d), $d, $d, 0, 90)
                     $path.AddArc($r.X, ($r.Bottom - $d), $d, $d, 90, 90)
                     $path.CloseFigure()
+                    $oldRegion = $s.Region
                     $s.Region = New-Object System.Drawing.Region($path)
+                    if ($oldRegion) { $oldRegion.Dispose() }
                 }
                 $path.Dispose()
             }
@@ -905,51 +1217,61 @@ function Install-IPBanFromArchive {
     Start-Service $script:ServiceName
 }
 
+function ConvertTo-CleanFirewallEntry {
+    param(
+        [string]$RawAddress,
+        [string]$RuleName,
+        [string]$ActionType,
+        [string]$ActionLabel,
+        [bool]$Enabled
+    )
+    $trim = if ($RawAddress) { $RawAddress.Trim() } else { "" }
+    if (-not $trim -or $trim -eq "*") { return $null }
+
+    if ($trim -match '^([^-\s]+)-\1$') {
+        $trim = $matches[1].Trim()
+    }
+
+    if ($trim -like "255.255.255.255*" -or $trim -like "*-255.255.255.255" -or $trim -eq "255.255.255.255") {
+        return $null
+    }
+
+    $cleanIp = $trim.Replace("/255.255.255.255", "").Replace("/32", "")
+    if ($cleanIp -eq "255.255.255.255" -or $cleanIp -like "255.255.255.255*") {
+        return $null
+    }
+
+    return [PSCustomObject]@{
+        IPAddress   = $cleanIp
+        RuleName    = $RuleName
+        ActionType  = $ActionType
+        ActionLabel = $ActionLabel
+        Enabled     = $Enabled
+    }
+}
+
 function Get-FirewallBannedIPs {
-    $results = @()
+    $results = New-Object 'System.Collections.Generic.List[object]'
+    $lblAllow = T "ActionLabelAllow"
+    $lblBlack = T "ActionLabelBlacklist"
+    $lblBlock = T "ActionLabelBlock"
+
     try {
         $fw = New-Object -ComObject HNetCfg.FwPolicy2
         foreach ($rule in $fw.Rules) {
             if ($rule.Name -like "IPBan*") {
-                # Якщо правило блокування IPBan було вимкнено - автоматично відновлюємо активність
-                if (-not $rule.Enabled -and $rule.Action -eq 0 -and $rule.Name -notlike "*Whitelist*") {
-                    try { $rule.Enabled = $true } catch {}
-                }
-                # Вимкнені правила не блокують трафік і не повинні показуватися як активні блокування
+                # Читаємо лише активні правила без мовчазної зміни їхнього стану
                 if (-not $rule.Enabled) { continue }
+
+                $isWhite = ($rule.Action -ne 0) -or ($rule.Name -like "*Whitelist*")
+                $isBlacklist = (-not $isWhite) -and ($rule.Name -like "*Blacklist*")
+                $actionType = if ($isWhite) { "Allow" } elseif ($isBlacklist) { "Blacklist" } else { "Block" }
+                $actionLabel = if ($isWhite) { $lblAllow } elseif ($isBlacklist) { $lblBlack } else { $lblBlock }
 
                 $ips = $rule.RemoteAddresses -split ","
                 foreach ($ip in $ips) {
-                    $trim = $ip.Trim()
-                    if (-not $trim -or $trim -eq "*") { continue }
-
-                    # Нормалізація діапазону X.X.X.X-X.X.X.X до одного IP
-                    if ($trim -match '^([^-\s]+)-\1$') {
-                        $trim = $matches[1].Trim()
-                    }
-
-                    # Пропуск dummy/broadcast адрес Windows Firewall
-                    if ($trim -like "255.255.255.255*" -or $trim -like "*-255.255.255.255" -or $trim -eq "255.255.255.255") {
-                        continue
-                    }
-
-                    $cleanIp = $trim.Replace("/255.255.255.255", "").Replace("/32", "")
-                    if ($cleanIp -eq "255.255.255.255" -or $cleanIp -like "255.255.255.255*") {
-                        continue
-                    }
-
-                    $isWhite = ($rule.Action -ne 0) -or ($rule.Name -like "*Whitelist*")
-                    $isBlacklist = (-not $isWhite) -and ($rule.Name -like "*Blacklist*")
-                    $actionType = if ($isWhite) { "Allow" } elseif ($isBlacklist) { "Blacklist" } else { "Block" }
-                    $actionLabel = if ($isWhite) { "⚪ Дозволено (Whitelist)" } elseif ($isBlacklist) { "🏴 Чорний список (Blacklist)" } else { "⛔ Локальне блокування" }
-
-                    $results += [PSCustomObject]@{
-                        IPAddress   = $cleanIp
-                        RuleName    = $rule.Name
-                        ActionType  = $actionType
-                        ActionLabel = $actionLabel
-                        Enabled     = $rule.Enabled
-                    }
+                    $entry = ConvertTo-CleanFirewallEntry -RawAddress $ip -RuleName $rule.Name -ActionType $actionType -ActionLabel $actionLabel -Enabled $rule.Enabled
+                    if ($null -ne $entry) { $results.Add($entry) }
                 }
             }
         }
@@ -957,47 +1279,23 @@ function Get-FirewallBannedIPs {
         try {
             $rules = Get-NetFirewallRule -Name "IPBan*" -ErrorAction SilentlyContinue
             foreach ($r in $rules) {
-                if (-not $r.Enabled -and $r.Action -eq "Block" -and $r.Name -notlike "*Whitelist*") {
-                    try { Enable-NetFirewallRule -Name $r.Name -ErrorAction SilentlyContinue } catch {}
-                }
                 if (-not $r.Enabled) { continue }
+                $isWhite = ($r.Action -ne "Block") -or ($r.Name -like "*Whitelist*")
+                $isBlacklist = (-not $isWhite) -and ($r.Name -like "*Blacklist*")
+                $actionType = if ($isWhite) { "Allow" } elseif ($isBlacklist) { "Blacklist" } else { "Block" }
+                $actionLabel = if ($isWhite) { $lblAllow } elseif ($isBlacklist) { $lblBlack } else { $lblBlock }
+
                 $filters = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $r -ErrorAction SilentlyContinue
                 foreach ($f in $filters) {
                     foreach ($ip in $f.RemoteAddress) {
-                        $trim = $ip.Trim()
-                        if (-not $trim -or $trim -eq "*") { continue }
-
-                        if ($trim -match '^([^-\s]+)-\1$') {
-                            $trim = $matches[1].Trim()
-                        }
-
-                        if ($trim -like "255.255.255.255*" -or $trim -like "*-255.255.255.255" -or $trim -eq "255.255.255.255") {
-                            continue
-                        }
-
-                        $cleanIp = $trim.Replace("/255.255.255.255", "").Replace("/32", "")
-                        if ($cleanIp -eq "255.255.255.255" -or $cleanIp -like "255.255.255.255*") {
-                            continue
-                        }
-
-                        $isWhite = ($r.Action -ne "Block") -or ($r.Name -like "*Whitelist*")
-                        $isBlacklist = (-not $isWhite) -and ($r.Name -like "*Blacklist*")
-                        $actionType = if ($isWhite) { "Allow" } elseif ($isBlacklist) { "Blacklist" } else { "Block" }
-                        $actionLabel = if ($isWhite) { "⚪ Дозволено (Whitelist)" } elseif ($isBlacklist) { "🏴 Чорний список (Blacklist)" } else { "⛔ Локальне блокування" }
-
-                        $results += [PSCustomObject]@{
-                            IPAddress   = $cleanIp
-                            RuleName    = $r.Name
-                            ActionType  = $actionType
-                            ActionLabel = $actionLabel
-                            Enabled     = $r.Enabled
-                        }
+                        $entry = ConvertTo-CleanFirewallEntry -RawAddress $ip -RuleName $r.Name -ActionType $actionType -ActionLabel $actionLabel -Enabled $r.Enabled
+                        if ($null -ne $entry) { $results.Add($entry) }
                     }
                 }
             }
         } catch {}
     }
-    return ,$results
+    return ,$results.ToArray()
 }
 
 function Get-IPBanTimesMap {
@@ -1028,14 +1326,13 @@ function Get-IPBanTimesMap {
         }
     }
 
-    # 2. Читання logfile.txt через швидкий стрімінг Select-String
+    # 2. Читання останніх 2000 рядків logfile.txt (щоб великі логи не гальмували інтерфейс)
     $logFile = Join-Path $path "logfile.txt"
     if (Test-Path $logFile) {
         try {
-            $foundMatches = Select-String -Path $logFile -Pattern '(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}).*?Banning ip address:\s*([^,\s]+)' -Encoding UTF8 -ErrorAction SilentlyContinue
-            if ($foundMatches) {
-                foreach ($m in $foundMatches) {
-                    $line = $m.Line
+            $tailLines = Get-Content -Path $logFile -Tail 2000 -Encoding UTF8 -ErrorAction SilentlyContinue
+            if ($tailLines) {
+                foreach ($line in $tailLines) {
                     if ($line -match '^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}).*?Banning ip address:\s*([^,\s]+)') {
                         $rawTime = $Matches[1]
                         $ip = $Matches[2].Trim()
@@ -1191,21 +1488,65 @@ function Get-VisualBar([double]$percent, [int]$maxBlocks = 12) {
 }
 
 function Resolve-NextPendingGeoIP {
-    if ($script:GeoIPPending.Count -eq 0) { return }
-    if ($script:GeoIPIsBusy) { return }
-    $script:GeoIPIsBusy = $true
+    $resolvedAny = $false
 
-    try {
-        # Беремо пачку до 100 адрес для пакетного запиту
-        $batch = @()
+    # 1. Якщо є активне фонове завдання GeoIP — перевіряємо завершення без блокування UI
+    if ($script:GeoIPAsyncHandle) {
+        if (-not $script:GeoIPAsyncHandle.IsCompleted) { return }
+        try {
+            $bgRes = $script:GeoIPAsyncPowerShell.EndInvoke($script:GeoIPAsyncHandle)
+            if ($bgRes -and $bgRes.Count -gt 0) {
+                $payload = $bgRes[0]
+                if ($payload.Resolved) {
+                    foreach ($k in $payload.Resolved.Keys) {
+                        $item = $payload.Resolved[$k]
+                        $code = $item.Code
+                        $script:GeoIPCache[$k] = @{
+                            Code  = $code
+                            Name  = $item.Name
+                            Emoji = (Get-CountryFlagEmoji $code)
+                        }
+                        $resolvedAny = $true
+                    }
+                }
+                if ($payload.BatchFailed) {
+                    $script:GeoIPConsecutiveFails++
+                } else {
+                    $script:GeoIPConsecutiveFails = 0
+                    if ($script:GeoIPTimer) { $script:GeoIPTimer.Interval = 350 }
+                }
+                if ($payload.Failed) {
+                    foreach ($fIp in $payload.Failed) {
+                        $cnt = if ($script:GeoIPFailCounts.ContainsKey($fIp)) { $script:GeoIPFailCounts[$fIp] + 1 } else { 1 }
+                        $script:GeoIPFailCounts[$fIp] = $cnt
+                        if ($cnt -lt 2) {
+                            $script:GeoIPPending.Add($fIp) | Out-Null
+                        }
+                    }
+                }
+                if ($script:GeoIPConsecutiveFails -ge 3 -and $script:GeoIPTimer) {
+                    $script:GeoIPTimer.Interval = 60000
+                }
+            }
+        } catch {
+            $script:GeoIPConsecutiveFails++
+        } finally {
+            try { $script:GeoIPAsyncPowerShell.Dispose() } catch {}
+            $script:GeoIPAsyncPowerShell = $null
+            $script:GeoIPAsyncHandle = $null
+            $script:GeoIPIsBusy = $false
+        }
+    }
+
+    # 2. Якщо ще не зайняті і є нові IP в черзі — запускаємо обробку
+    if (-not $script:GeoIPIsBusy -and $script:GeoIPPending.Count -gt 0) {
+        $batch = New-Object 'System.Collections.Generic.List[string]'
         foreach ($item in $script:GeoIPPending) {
-            $batch += $item
+            $batch.Add($item)
             if ($batch.Count -ge 100) { break }
         }
 
-        $resolvedAny = $false
-        $remoteIPs = @()
-
+        $remoteIPs = New-Object 'System.Collections.Generic.List[string]'
         foreach ($ip in $batch) {
             $script:GeoIPPending.Remove($ip) | Out-Null
             if (Test-IsPrivateIP $ip) {
@@ -1216,106 +1557,119 @@ function Resolve-NextPendingGeoIP {
                 }
                 $resolvedAny = $true
             } else {
-                $remoteIPs += $ip
+                $cnt = if ($script:GeoIPFailCounts.ContainsKey($ip)) { $script:GeoIPFailCounts[$ip] } else { 0 }
+                if ($cnt -lt 2) {
+                    $remoteIPs.Add($ip)
+                }
             }
         }
 
         if ($remoteIPs.Count -gt 0) {
-            $batchSuccess = $false
-            # 1. Пакетний запит через ip-api.com/batch (до 100 IP за 1 HTTP POST)
+            $script:GeoIPIsBusy = $true
             try {
-                $queries = @($remoteIPs | ForEach-Object { @{ query = $_ } })
-                $jsonBody = $queries | ConvertTo-Json -Compress
-                $url = "http://ip-api.com/batch?fields=status,country,countryCode,query"
-                $resList = Invoke-RestMethod -Uri $url -Method Post -Body $jsonBody -ContentType "application/json" -TimeoutSec 6 -ErrorAction Stop
+                $ipArray = $remoteIPs.ToArray()
+                $psGeo = [powershell]::Create()
+                [void]$psGeo.AddScript({
+                    param($ips)
+                    $resolved = @{}
+                    $failed = New-Object 'System.Collections.Generic.List[string]'
+                    $batchFailed = $false
 
-                if ($resList) {
-                    foreach ($res in $resList) {
-                        if ($res -and $res.query) {
-                            $qIp = $res.query
-                            if ($res.status -eq "success" -and $res.countryCode) {
-                                $code = $res.countryCode
-                                $name = $res.country
-                                $emoji = Get-CountryFlagEmoji $code
-                                $script:GeoIPCache[$qIp] = @{
-                                    Code  = $code
-                                    Name  = $name
-                                    Emoji = $emoji
-                                }
-                                $resolvedAny = $true
-                            } else {
-                                # Запасний варіант для IP, не знайденого в ip-api
-                                try {
-                                    $res2 = Invoke-RestMethod -Uri "https://api.country.is/$qIp" -TimeoutSec 2 -ErrorAction Stop
-                                    if ($res2 -and $res2.country) {
-                                        $code = $res2.country
-                                        $script:GeoIPCache[$qIp] = @{
-                                            Code  = $code
-                                            Name  = $code
-                                            Emoji = (Get-CountryFlagEmoji $code)
-                                        }
-                                        $resolvedAny = $true
-                                    }
-                                } catch {}
-                            }
-                        }
-                    }
-                    $batchSuccess = $true
-                }
-            } catch {
-                $batchSuccess = $false
-            }
-
-            # 2. Якщо пакетний запит не пройшов (блокування/таймаут), обробляємо запасним сервісом
-            if (-not $batchSuccess) {
-                $subBatch = @($remoteIPs | Select-Object -First 5)
-                foreach ($ip in $subBatch) {
                     try {
-                        $res2 = Invoke-RestMethod -Uri "https://api.country.is/$ip" -TimeoutSec 2 -ErrorAction Stop
-                        if ($res2 -and $res2.country) {
-                            $code = $res2.country
-                            $script:GeoIPCache[$ip] = @{
-                                Code  = $code
-                                Name  = $code
-                                Emoji = (Get-CountryFlagEmoji $code)
+                        $proto = [System.Net.SecurityProtocolType]::Tls12
+                        try { $proto = $proto -bor ([Enum]::Parse([System.Net.SecurityProtocolType], "Tls13")) } catch {}
+                        [System.Net.ServicePointManager]::SecurityProtocol = $proto
+                    } catch {}
+
+                    $batchSuccess = $false
+                    try {
+                        $queries = @($ips | ForEach-Object { @{ query = $_ } })
+                        $jsonBody = $queries | ConvertTo-Json -Compress
+                        if ($ips.Count -eq 1) { $jsonBody = "[$jsonBody]" }
+                        $url = "http://ip-api.com/batch?fields=status,country,countryCode,query"
+                        $resList = Invoke-RestMethod -Uri $url -Method Post -Body $jsonBody -ContentType "application/json" -TimeoutSec 6 -ErrorAction Stop
+                        if ($resList) {
+                            foreach ($res in $resList) {
+                                if ($res -and $res.query) {
+                                    $qIp = $res.query
+                                    if ($res.status -eq "success" -and $res.countryCode) {
+                                        $resolved[$qIp] = @{ Code = $res.countryCode; Name = $res.country }
+                                    } else {
+                                        try {
+                                            $res2 = Invoke-RestMethod -Uri "https://api.country.is/$qIp" -TimeoutSec 2 -ErrorAction Stop
+                                            if ($res2 -and $res2.country) {
+                                                $resolved[$qIp] = @{ Code = $res2.country; Name = $res2.country }
+                                            } else {
+                                                $failed.Add($qIp)
+                                            }
+                                        } catch {
+                                            $failed.Add($qIp)
+                                        }
+                                    }
+                                }
                             }
-                            $resolvedAny = $true
-                        } else {
-                            $script:GeoIPPending.Add($ip) | Out-Null
+                            $batchSuccess = $true
                         }
                     } catch {
-                        $script:GeoIPPending.Add($ip) | Out-Null
+                        $batchSuccess = $false
                     }
-                }
-                if ($remoteIPs.Count -gt 5) {
-                    for ($i = 5; $i -lt $remoteIPs.Count; $i++) {
-                        $script:GeoIPPending.Add($remoteIPs[$i]) | Out-Null
-                    }
-                }
-            }
-        }
 
-        if ($resolvedAny) {
-            # Оновлюємо комірки таблиці $dgvBanned
-            if ($dgvBanned -and $dgvBanned.Columns["Country"]) {
-                $cIdx = $dgvBanned.Columns["Country"].Index
-                for ($r = 0; $r -lt $dgvBanned.Rows.Count; $r++) {
-                    $row = $dgvBanned.Rows[$r]
-                    $cellIp = $row.Cells["IPAddress"].Value
-                    if ($cellIp) {
-                        $clean = $cellIp.ToString().Trim().Replace("/255.255.255.255", "").Replace("/32", "")
-                        if ($script:GeoIPCache.ContainsKey($clean)) {
-                            $geo = $script:GeoIPCache[$clean]
-                            $row.Cells[$cIdx].Value = Format-CountryDisplay $geo.Code $geo.Name
+                    if (-not $batchSuccess) {
+                        $batchFailed = $true
+                        $subLimit = [Math]::Min(5, $ips.Count)
+                        for ($i = 0; $i -lt $subLimit; $i++) {
+                            $ip = $ips[$i]
+                            try {
+                                $res2 = Invoke-RestMethod -Uri "https://api.country.is/$ip" -TimeoutSec 2 -ErrorAction Stop
+                                if ($res2 -and $res2.country) {
+                                    $resolved[$ip] = @{ Code = $res2.country; Name = $res2.country }
+                                    $batchFailed = $false
+                                } else {
+                                    $failed.Add($ip)
+                                }
+                            } catch {
+                                $failed.Add($ip)
+                            }
+                        }
+                        for ($i = $subLimit; $i -lt $ips.Count; $i++) {
+                            $failed.Add($ips[$i])
                         }
                     }
+
+                    return @{
+                        Resolved    = $resolved
+                        Failed      = $failed.ToArray()
+                        BatchFailed = $batchFailed
+                    }
+                }).AddArgument($ipArray)
+
+                $script:GeoIPAsyncPowerShell = $psGeo
+                $script:GeoIPAsyncHandle = $psGeo.BeginInvoke()
+            } catch {
+                $script:GeoIPIsBusy = $false
+                $script:GeoIPAsyncPowerShell = $null
+                $script:GeoIPAsyncHandle = $null
+            }
+        }
+    }
+
+    if ($resolvedAny) {
+        if ($dgvBanned -and $dgvBanned.Columns["Country"]) {
+            $cIdx = $dgvBanned.Columns["Country"].Index
+            for ($r = 0; $r -lt $dgvBanned.Rows.Count; $r++) {
+                $row = $dgvBanned.Rows[$r]
+                $cellIp = $row.Cells["IPAddress"].Value
+                if ($cellIp) {
+                    $clean = $cellIp.ToString().Trim().Replace("/255.255.255.255", "").Replace("/32", "")
+                    if ($script:GeoIPCache.ContainsKey($clean)) {
+                        $geo = $script:GeoIPCache[$clean]
+                        $row.Cells[$cIdx].Value = Format-CountryDisplay $geo.Code $geo.Name
+                    }
                 }
             }
-            Save-GeoIPCache
-            Update-StatsUI
         }
-    } finally {
-        $script:GeoIPIsBusy = $false
+        Save-GeoIPCache
+        Update-StatsUI
     }
 }
 
@@ -1368,10 +1722,50 @@ function Unban-IPAddress {
     return $success
 }
 
+function Test-ValidIPOrCidr([string]$addr) {
+    if ([string]::IsNullOrWhiteSpace($addr)) { return $false }
+    $trim = $addr.Trim()
+    if ($trim -match '^([^/]+)/(\d+)$') {
+        $base = $Matches[1]
+        $prefix = [int]$Matches[2]
+        $parsed = $null
+        if ([System.Net.IPAddress]::TryParse($base, [ref]$parsed)) {
+            if ($parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                return ($prefix -ge 0 -and $prefix -le 32)
+            }
+            return ($prefix -ge 0 -and $prefix -le 128)
+        }
+        return $false
+    }
+    $parsedIp = $null
+    return [System.Net.IPAddress]::TryParse($trim, [ref]$parsedIp)
+}
+
 function Ban-IPAddressManual {
     param([string]$ip)
     if ([string]::IsNullOrWhiteSpace($ip)) { return $false }
     $cleanIp = $ip.Trim().Replace("/255.255.255.255", "").Replace("/32", "")
+
+    if (-not (Test-ValidIPOrCidr $cleanIp)) {
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "ManualBanInvalid"), $cleanIp), (T "MsgWarnTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        return $false
+    }
+
+    # Захист від блокування loopback/службових адрес
+    if ($cleanIp -eq "127.0.0.1" -or $cleanIp -like "127.*" -or $cleanIp -eq "::1" -or $cleanIp -ieq "localhost" -or $cleanIp -eq "0.0.0.0" -or $cleanIp -eq "255.255.255.255") {
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "ManualBanProtected"), $cleanIp), (T "MsgWarnTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        return $false
+    }
+
+    # Попередження при спробі заблокувати власну локальну IP-адресу
+    try {
+        $localIPs = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } | ForEach-Object { $_.IPAddress })
+        if ($localIPs -contains $cleanIp) {
+            $ans = [System.Windows.Forms.MessageBox]::Show([string]::Format((T "ManualBanSelfWarn"), $cleanIp), (T "MsgConfirmTitle"), [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+            if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return $false }
+        }
+    } catch {}
+
     if (-not $script:ManualBanTimes) { $script:ManualBanTimes = @{} }
     $script:ManualBanTimes[$cleanIp] = (Get-Date)
 
@@ -1389,7 +1783,7 @@ function Ban-IPAddressManual {
             $ruleType = [Type]::GetTypeFromProgID("HNetCfg.FWRule")
             $newRule = [Activator]::CreateInstance($ruleType)
             $newRule.Name = "IPBan_Manual_Block"
-            $newRule.Description = "Ручне блокування IP-адреси через IPBan GUI Manager"
+            $newRule.Description = "Manual IP block via IPBan Control Center"
             $newRule.Action = 0 # NET_FW_ACTION_BLOCK
             $newRule.Direction = 1 # NET_FW_RULE_DIR_IN
             $newRule.Enabled = $true
@@ -1397,23 +1791,29 @@ function Ban-IPAddressManual {
             $newRule.RemoteAddresses = $cleanIp
             $fw.Rules.Add($newRule)
         } else {
-            $addresses = ($manualRule.RemoteAddresses -split ",") | ForEach-Object { $_.Trim() }
+            $addresses = @($manualRule.RemoteAddresses -split "," | ForEach-Object {
+                $a = $_.Trim().Replace("/255.255.255.255", "").Replace("/32", "")
+                if ($a -match '^([^-\s]+)-\1$') { $a = $matches[1].Trim() }
+                $a
+            } | Where-Object {
+                $_ -and $_ -ne "255.255.255.255" -and -not ($_ -like "255.255.255.255*") -and -not ($_ -like "*-255.255.255.255")
+            })
             if ($addresses -notcontains $cleanIp) {
                 $addresses += $cleanIp
-                $manualRule.RemoteAddresses = ($addresses -join ",")
-                $manualRule.Enabled = $true
             }
+            $manualRule.RemoteAddresses = ($addresses -join ",")
+            $manualRule.Enabled = $true
         }
         return $true
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("Помилка додавання блокування у Firewall: $_", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "ManualBanFwErr"), $_), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
         return $false
     }
 }
 
 function Get-WindowsFailedLogins {
     param([int]$maxEvents = 30)
-    $events = @()
+    $events = New-Object 'System.Collections.Generic.List[object]'
     try {
         $rawEvents = Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4625} -MaxEvents $maxEvents -ErrorAction Stop
         foreach ($ev in $rawEvents) {
@@ -1427,29 +1827,29 @@ function Get-WindowsFailedLogins {
             $domain = $eventData['TargetDomainName']
             if ($domain -and $domain -ne "-") { $user = "$domain\$user" }
             $ip = $eventData['IpAddress']
-            if ([string]::IsNullOrWhiteSpace($ip) -or $ip -eq "-") { $ip = "Локальний процес" }
+            if ([string]::IsNullOrWhiteSpace($ip) -or $ip -eq "-") { $ip = T "LogonLocalProcess" }
             $workstation = $eventData['WorkstationName']
             $logonType = $eventData['LogonType']
             $logonTypeDesc = switch ($logonType) {
-                "2"  { "Interactive (Локально)" }
-                "3"  { "Network (Мережа/SMB)" }
-                "10" { "RemoteDesktop (RDP)" }
-                default { "Тип $logonType" }
+                "2"  { T "LogonInteractive" }
+                "3"  { T "LogonNetwork" }
+                "10" { T "LogonRDP" }
+                default { [string]::Format((T "LogonOtherType"), $logonType) }
             }
 
-            $events += [PSCustomObject]@{
+            $events.Add([PSCustomObject]@{
                 TimeCreated   = $ev.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
                 TargetUser    = $user
                 IPAddress     = $ip
                 LogonType     = $logonTypeDesc
                 Workstation   = $workstation
                 Status        = $eventData['Status']
-            }
+            })
         }
     } catch {
         # Подій немає або немає доступу
     }
-    return $events
+    return ,$events.ToArray()
 }
 
 # ------------------------------------------------------------------------------
@@ -1829,7 +2229,7 @@ $dgvBanned.Add_CellContentClick({
                 try {
                     [System.Diagnostics.Process]::Start("https://ipinfo.io/$ipStr") | Out-Null
                 } catch {
-                    [System.Windows.Forms.MessageBox]::Show("Не вдалося відкрити браузер: $_", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+                    [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgBrowserOpenErr"), $_), (T "MsgWarnTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
                 }
             }
         }
@@ -2158,7 +2558,7 @@ $panelStatsFooter.Controls.Add($lblStatsStatus)
 
 $btnRefreshStats.Add_Click({
     Update-StatsUI -forceRefreshHeavy $true
-    $lblStatsStatus.Text = if ($script:CurrentLang -eq "EN") { "Updated at $(Get-Date -Format 'HH:mm:ss')" } else { "Оновлено о $(Get-Date -Format 'HH:mm:ss')" }
+    $lblStatsStatus.Text = [string]::Format((T "StatsUpdatedAt"), (Get-Date -Format 'HH:mm:ss'))
 })
 
 # ==============================================================================
@@ -2398,8 +2798,9 @@ foreach ($proto in $script:MonitoredProtocols) {
     & $updateBadge $chkProto $lblBadge
 
     $script:ProtocolControls[$proto.Id] = @{
+        Card     = $cardPanel
         CheckBox = $chkProto
-        Badge = $lblBadge
+        Badge    = $lblBadge
     }
 
     $flpMonitoring.Controls.Add($cardPanel, $col, $row)
@@ -2431,9 +2832,9 @@ $txtAbuseApiKey.Size = New-Object System.Drawing.Size(420, 24)
 $gbAbuseIPDB.Controls.Add($txtAbuseApiKey)
 
 $llGetAbuseKey = New-Object System.Windows.Forms.LinkLabel
-$llGetAbuseKey.Text = "Отримати безкоштовний ключ на abuseipdb.com"
+$llGetAbuseKey.Text = (T "AbuseGetKeyLink")
 $llGetAbuseKey.Font = New-Object System.Drawing.Font("Segoe UI", 8.5)
-$llGetAbuseKey.Location = New-Object System.Drawing.Point(770, 33)
+$llGetAbuseKey.Location = New-Object System.Drawing.Point(340, 56)
 $llGetAbuseKey.AutoSize = $true
 $llGetAbuseKey.Add_Click({
     try { [System.Diagnostics.Process]::Start("https://www.abuseipdb.com/register") } catch {}
@@ -2444,14 +2845,14 @@ $gbAbuseIPDB.Controls.Add($llGetAbuseKey)
 $lblAbuseConfidence = New-Object System.Windows.Forms.Label
 $lblAbuseConfidence.Text = (T "LblAbuseConfidence")
 $lblAbuseConfidence.Font = New-Object System.Drawing.Font("Segoe UI", 9)
-$lblAbuseConfidence.Location = New-Object System.Drawing.Point(20, 70)
+$lblAbuseConfidence.Location = New-Object System.Drawing.Point(20, 84)
 $lblAbuseConfidence.AutoSize = $true
 $gbAbuseIPDB.Controls.Add($lblAbuseConfidence)
 
 $numAbuseConfidence = New-Object System.Windows.Forms.NumericUpDown
 $numAbuseConfidence.Font = New-Object System.Drawing.Font("Segoe UI", 9)
-$numAbuseConfidence.Location = New-Object System.Drawing.Point(340, 68)
-$numAbuseConfidence.Size = New-Object System.Drawing.Size(85, 25)
+$numAbuseConfidence.Location = New-Object System.Drawing.Point(340, 82)
+$numAbuseConfidence.Size = New-Object System.Drawing.Size(80, 25)
 $numAbuseConfidence.Minimum = 25
 $numAbuseConfidence.Maximum = 100
 $numAbuseConfidence.Value = 100
@@ -2460,18 +2861,18 @@ $gbAbuseIPDB.Controls.Add($numAbuseConfidence)
 $lblAbuseLimit = New-Object System.Windows.Forms.Label
 $lblAbuseLimit.Text = (T "LblAbuseLimit")
 $lblAbuseLimit.Font = New-Object System.Drawing.Font("Segoe UI", 9)
-$lblAbuseLimit.Location = New-Object System.Drawing.Point(460, 70)
+$lblAbuseLimit.Location = New-Object System.Drawing.Point(435, 84)
 $lblAbuseLimit.AutoSize = $true
 $gbAbuseIPDB.Controls.Add($lblAbuseLimit)
 
 $numAbuseLimit = New-Object System.Windows.Forms.NumericUpDown
 $numAbuseLimit.Font = New-Object System.Drawing.Font("Segoe UI", 9)
-$numAbuseLimit.Location = New-Object System.Drawing.Point(670, 68)
-$numAbuseLimit.Size = New-Object System.Drawing.Size(90, 25)
+$numAbuseLimit.Location = New-Object System.Drawing.Point(680, 82)
+$numAbuseLimit.Size = New-Object System.Drawing.Size(85, 25)
 $numAbuseLimit.Minimum = 50
 $numAbuseLimit.Maximum = 10000
 $numAbuseLimit.Increment = 100
-$numAbuseLimit.Value = 1000
+$numAbuseLimit.Value = 500
 $gbAbuseIPDB.Controls.Add($numAbuseLimit)
 
 # 3. Рядок: Авто-репорт опція (вимкнена за замовчуванням)
@@ -2479,7 +2880,7 @@ $chkAbuseAutoReport = New-Object System.Windows.Forms.CheckBox
 $chkAbuseAutoReport.Text = (T "ChkAbuseAutoReport")
 $chkAbuseAutoReport.Font = New-Object System.Drawing.Font("Segoe UI", 9)
 $chkAbuseAutoReport.ForeColor = [System.Drawing.Color]::FromArgb(185, 28, 28)
-$chkAbuseAutoReport.Location = New-Object System.Drawing.Point(20, 108)
+$chkAbuseAutoReport.Location = New-Object System.Drawing.Point(20, 120)
 $chkAbuseAutoReport.AutoSize = $true
 $chkAbuseAutoReport.Checked = $false
 $gbAbuseIPDB.Controls.Add($chkAbuseAutoReport)
@@ -2492,48 +2893,167 @@ $btnFetchAbuse.BackColor = [System.Drawing.Color]::FromArgb(59, 130, 246)
 $btnFetchAbuse.ForeColor = [System.Drawing.Color]::White
 $btnFetchAbuse.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $btnFetchAbuse.FlatAppearance.BorderSize = 0
-$btnFetchAbuse.Location = New-Object System.Drawing.Point(20, 145)
-$btnFetchAbuse.Size = New-Object System.Drawing.Size(340, 36)
+$btnFetchAbuse.Location = New-Object System.Drawing.Point(20, 152)
+$btnFetchAbuse.Size = New-Object System.Drawing.Size(320, 36)
 $gbAbuseIPDB.Controls.Add($btnFetchAbuse)
 Set-SmoothButton $btnFetchAbuse 7
 
 $lblAbuseStatus = New-Object System.Windows.Forms.Label
-$lblAbuseStatus.Location = New-Object System.Drawing.Point(375, 154)
+$lblAbuseStatus.Location = New-Object System.Drawing.Point(355, 161)
 $lblAbuseStatus.AutoSize = $true
 $lblAbuseStatus.Font = New-Object System.Drawing.Font("Segoe UI", 8.5)
 $lblAbuseStatus.ForeColor = [System.Drawing.Color]::FromArgb(100, 116, 139)
-$lblAbuseStatus.Text = "Готово до синхронізації"
+$lblAbuseStatus.Text = (T "AbuseStatusReady")
 $gbAbuseIPDB.Controls.Add($lblAbuseStatus)
 
-# Панель кнопок збереження налаштувань
+# 5. Рядок: Попередження про навантаження BFE / Firewall
+$lblAbusePerfHint = New-Object System.Windows.Forms.Label
+$lblAbusePerfHint.Location = New-Object System.Drawing.Point(20, 198)
+$lblAbusePerfHint.AutoSize = $true
+$lblAbusePerfHint.MaximumSize = New-Object System.Drawing.Size(940, 0)
+$lblAbusePerfHint.Font = New-Object System.Drawing.Font("Segoe UI", 8.25)
+$lblAbusePerfHint.ForeColor = [System.Drawing.Color]::FromArgb(180, 83, 9)
+$lblAbusePerfHint.Text = (T "AbusePerfHint")
+$gbAbuseIPDB.Controls.Add($lblAbusePerfHint)
+$gbAbuseIPDB.Size = New-Object System.Drawing.Size(990, 248)
+
+# Адаптивна панель кнопок збереження налаштувань
+$panelSettingsActions = New-Object System.Windows.Forms.FlowLayoutPanel
+$panelSettingsActions.Location = New-Object System.Drawing.Point(20, 972)
+$panelSettingsActions.Size = New-Object System.Drawing.Size(990, 48)
+$panelSettingsActions.WrapContents = $true
+$panelSettingsActions.AutoSize = $true
+$panelSettingsActions.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+$scrollSettings.Controls.Add($panelSettingsActions)
+
 $btnSaveConfig = New-Object System.Windows.Forms.Button
-$btnSaveConfig.Text = "Зберегти налаштування у файл"
+$btnSaveConfig.Text = (T "BtnSaveConfig")
 $btnSaveConfig.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
 $btnSaveConfig.BackColor = [System.Drawing.Color]::FromArgb(22, 163, 74)
 $btnSaveConfig.ForeColor = [System.Drawing.Color]::White
 $btnSaveConfig.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $btnSaveConfig.FlatAppearance.BorderSize = 0
-$btnSaveConfig.Location = New-Object System.Drawing.Point(20, 930)
 $btnSaveConfig.Size = New-Object System.Drawing.Size(260, 38)
-$scrollSettings.Controls.Add($btnSaveConfig)
+$btnSaveConfig.Margin = New-Object System.Windows.Forms.Padding(0, 0, 10, 6)
+$panelSettingsActions.Controls.Add($btnSaveConfig)
 
 $btnReloadConfig = New-Object System.Windows.Forms.Button
-$btnReloadConfig.Text = "Скинути до значень файлу"
+$btnReloadConfig.Text = (T "BtnReloadConfig")
 $btnReloadConfig.Font = New-Object System.Drawing.Font("Segoe UI", 9)
-$btnReloadConfig.Location = New-Object System.Drawing.Point(290, 930)
 $btnReloadConfig.Size = New-Object System.Drawing.Size(210, 38)
-$scrollSettings.Controls.Add($btnReloadConfig)
+$btnReloadConfig.Margin = New-Object System.Windows.Forms.Padding(0, 0, 10, 6)
+$panelSettingsActions.Controls.Add($btnReloadConfig)
 
 $btnRestoreBak = New-Object System.Windows.Forms.Button
-$btnRestoreBak.Text = "Відновити з бекапу (.bak)"
+$btnRestoreBak.Text = (T "BtnRestoreBak")
 $btnRestoreBak.Font = New-Object System.Drawing.Font("Segoe UI", 9)
-$btnRestoreBak.Location = New-Object System.Drawing.Point(510, 930)
 $btnRestoreBak.Size = New-Object System.Drawing.Size(210, 38)
-$scrollSettings.Controls.Add($btnRestoreBak)
+$btnRestoreBak.Margin = New-Object System.Windows.Forms.Padding(0, 0, 10, 6)
+$panelSettingsActions.Controls.Add($btnRestoreBak)
 
 Set-SmoothButton $btnSaveConfig 8
 Set-SmoothButton $btnReloadConfig 8
 Set-SmoothButton $btnRestoreBak 8
+
+function Update-SettingsLayout {
+    if (-not $scrollSettings -or -not $gbGeneral) { return }
+    $w = [Math]::Max(640, ($scrollSettings.ClientSize.Width - 44))
+
+    $gbGeneral.Width = $w
+    $inputX = [Math]::Min(430, [Math]::Max(340, [int]($w * 0.45)))
+    $lblMaxW = $inputX - 30
+    $lblFailedAttempts.MaximumSize = New-Object System.Drawing.Size($lblMaxW, 0)
+    $lblBanTime.MaximumSize = New-Object System.Drawing.Size($lblMaxW, 0)
+    $lblExpireTime.MaximumSize = New-Object System.Drawing.Size($lblMaxW, 0)
+    $lblCycleTime.MaximumSize = New-Object System.Drawing.Size($lblMaxW, 0)
+
+    $numFailedAttempts.Left = $inputX
+    $cbBanTimePreset.Left = $inputX
+    $cbBanTimePreset.Width = [Math]::Max(155, [Math]::Min(200, ($w - $inputX - 145)))
+    $txtBanTimeCustom.Left = $cbBanTimePreset.Right + 10
+    $txtBanTimeCustom.Width = [Math]::Max(95, [Math]::Min(120, ($w - $txtBanTimeCustom.Left - 20)))
+    $txtExpireTime.Left = $inputX
+    $txtCycleTime.Left = $inputX
+
+    $gbBehavior.Width = $w
+    $chkMaxW = $w - 35
+    $chkClearOnRestart.MaximumSize = New-Object System.Drawing.Size($chkMaxW, 0)
+    $chkClearOnSuccess.MaximumSize = New-Object System.Drawing.Size($chkMaxW, 0)
+    $chkProcessInternal.MaximumSize = New-Object System.Drawing.Size($chkMaxW, 0)
+    $chkResetUnbanned.MaximumSize = New-Object System.Drawing.Size($chkMaxW, 0)
+    $chkStartInTray.MaximumSize = New-Object System.Drawing.Size($chkMaxW, 0)
+
+    $gbMonitoring.Width = $w
+    $lblMonitoringDesc.MaximumSize = New-Object System.Drawing.Size($chkMaxW, 0)
+    $cols = if ($w -lt 850) { 2 } else { 3 }
+    if ($flpMonitoring.ColumnCount -ne $cols) {
+        $rowsNeeded = [int][Math]::Ceiling($script:MonitoredProtocols.Count / $cols)
+        $flpMonitoring.SuspendLayout()
+        $flpMonitoring.Controls.Clear()
+        $flpMonitoring.ColumnStyles.Clear()
+        $flpMonitoring.RowStyles.Clear()
+        $flpMonitoring.ColumnCount = $cols
+        $flpMonitoring.RowCount = $rowsNeeded
+        $pct = 100.0 / $cols
+        for ($c = 0; $c -lt $cols; $c++) {
+            [void]$flpMonitoring.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, $pct)))
+        }
+        for ($r = 0; $r -lt $rowsNeeded; $r++) {
+            [void]$flpMonitoring.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 42)))
+        }
+        $idx = 0
+        foreach ($proto in $script:MonitoredProtocols) {
+            $ctl = $script:ProtocolControls[$proto.Id]
+            if ($ctl -and $ctl.Card) {
+                $c = [int]($idx % $cols)
+                $r = [int][Math]::Floor($idx / $cols)
+                $flpMonitoring.Controls.Add($ctl.Card, $c, $r)
+            }
+            $idx++
+        }
+        $flpMonitoring.Height = $rowsNeeded * 42 + 6
+        $gbMonitoring.Height = 58 + $flpMonitoring.Height + 12
+        $flpMonitoring.ResumeLayout()
+    }
+    $flpMonitoring.Width = $w - 36
+    $colW = [int](($flpMonitoring.Width - 10) / $cols)
+    foreach ($proto in $script:MonitoredProtocols) {
+        $ctl = $script:ProtocolControls[$proto.Id]
+        if ($ctl -and $ctl.CheckBox -and $ctl.Badge) {
+            $badgeW = 90
+            $ctl.Badge.Width = $badgeW
+            $ctl.Badge.Left = [Math]::Max(135, ($colW - $badgeW - 10))
+            $ctl.CheckBox.Width = [Math]::Max(120, ($ctl.Badge.Left - 8))
+        }
+    }
+
+    $gbAbuseIPDB.Top = $gbMonitoring.Bottom + 15
+    $gbAbuseIPDB.Width = $w
+    $abuseInputX = [Math]::Min(340, [Math]::Max(260, [int]($w * 0.36)))
+    $lblAbuseApiKey.MaximumSize = New-Object System.Drawing.Size(($abuseInputX - 25), 0)
+    $txtAbuseApiKey.Left = $abuseInputX
+    $txtAbuseApiKey.Width = [Math]::Max(200, ($w - $abuseInputX - 24))
+    $llGetAbuseKey.Left = $abuseInputX
+
+    $lblAbuseConfidence.MaximumSize = New-Object System.Drawing.Size(($abuseInputX - 25), 0)
+    $numAbuseConfidence.Left = $abuseInputX
+    $lblAbuseLimit.Left = $numAbuseConfidence.Right + 14
+    $numAbuseLimit.Left = [Math]::Min(($w - $numAbuseLimit.Width - 24), [Math]::Max(($lblAbuseLimit.Right + 8), ($numAbuseConfidence.Right + 215)))
+    if ($lblAbuseLimit.Right -gt $numAbuseLimit.Left - 6) {
+        $lblAbuseLimit.MaximumSize = New-Object System.Drawing.Size([Math]::Max(110, ($numAbuseLimit.Left - $lblAbuseLimit.Left - 6)), 0)
+    } else {
+        $lblAbuseLimit.MaximumSize = New-Object System.Drawing.Size(0, 0)
+    }
+
+    $chkAbuseAutoReport.MaximumSize = New-Object System.Drawing.Size($chkMaxW, 0)
+    $lblAbuseStatus.MaximumSize = New-Object System.Drawing.Size([Math]::Max(180, ($w - $lblAbuseStatus.Left - 20)), 0)
+    $lblAbusePerfHint.MaximumSize = New-Object System.Drawing.Size($chkMaxW, 0)
+    $gbAbuseIPDB.Height = [Math]::Max(248, ($lblAbusePerfHint.Bottom + 16))
+
+    $panelSettingsActions.Top = $gbAbuseIPDB.Bottom + 14
+    $panelSettingsActions.Width = $w
+}
+$scrollSettings.Add_Resize({ Update-SettingsLayout })
 
 # ==============================================================================
 # ВКЛАДКА 3: Білий та Чорний списки (Whitelist / Blacklist)
@@ -2618,10 +3138,11 @@ $layoutLists.Controls.Add($gbBlacklist, 1, 0)
 
 $layoutBlackInner = New-Object System.Windows.Forms.TableLayoutPanel
 $layoutBlackInner.Dock = [System.Windows.Forms.DockStyle]::Fill
-$layoutBlackInner.RowCount = 2
+$layoutBlackInner.RowCount = 3
 $layoutBlackInner.ColumnCount = 1
 $layoutBlackInner.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 35)))
 $layoutBlackInner.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+$layoutBlackInner.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, 45)))
 $gbBlacklist.Controls.Add($layoutBlackInner)
 
 $lblBlackDesc = New-Object System.Windows.Forms.Label
@@ -2639,6 +3160,32 @@ $txtBlacklist.Font = New-Object System.Drawing.Font("Consolas", 10)
 $txtBlacklist.BackColor = [System.Drawing.Color]::FromArgb(254, 242, 242)
 $txtBlacklist.ForeColor = [System.Drawing.Color]::FromArgb(153, 27, 27)
 $layoutBlackInner.Controls.Add($txtBlacklist, 0, 1)
+
+$panelBlackButtons = New-Object System.Windows.Forms.FlowLayoutPanel
+$panelBlackButtons.Dock = [System.Windows.Forms.DockStyle]::Fill
+$panelBlackButtons.Padding = New-Object System.Windows.Forms.Padding(0, 5, 0, 0)
+$layoutBlackInner.Controls.Add($panelBlackButtons, 0, 2)
+
+$btnClearBlacklist = New-Object System.Windows.Forms.Button
+$btnClearBlacklist.Text = (T "BtnClearBlacklist")
+$btnClearBlacklist.Size = New-Object System.Drawing.Size(250, 30)
+$btnClearBlacklist.Font = New-Object System.Drawing.Font("Segoe UI", 8.5, [System.Drawing.FontStyle]::Bold)
+$btnClearBlacklist.BackColor = [System.Drawing.Color]::FromArgb(254, 226, 226)
+$btnClearBlacklist.ForeColor = [System.Drawing.Color]::FromArgb(185, 28, 28)
+$panelBlackButtons.Controls.Add($btnClearBlacklist)
+Set-SmoothButton $btnClearBlacklist 6
+
+function Update-ListsCounters {
+    if (-not $gbWhitelist -or -not $gbBlacklist) { return }
+    $wCount = if ($txtWhitelist) {
+        @($txtWhitelist.Text -split '[,\r\n]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ }).Count
+    } else { 0 }
+    $bCount = if ($txtBlacklist) {
+        @($txtBlacklist.Text -split '[,\r\n]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ }).Count
+    } else { 0 }
+    $gbWhitelist.Text = [string]::Format((T "GbWhitelistFmt"), $wCount)
+    $gbBlacklist.Text = [string]::Format((T "GbBlacklistFmt"), $bCount)
+}
 
 # Нижня панель збереження списків
 $panelListsFooter = New-Object System.Windows.Forms.Panel
@@ -2843,8 +3390,8 @@ $gbSysStatus.Controls.Add($btnBrowseZip)
 
 $btnBrowseZip.Add_Click({
     $ofd = New-Object System.Windows.Forms.OpenFileDialog
-    $ofd.Filter = "IPBan Zip Архів (*.zip)|*.zip|Всі файли (*.*)|*.*"
-    $ofd.Title = "Оберіть архів інсталятора IPBan"
+    $ofd.Filter = (T "ZipFilter")
+    $ofd.Title = (T "ZipTitle")
     if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         $script:LocalZipBackup = $ofd.FileName
         Update-ServiceUI
@@ -3033,6 +3580,17 @@ function Update-UILanguage {
     $gbGeneral.Text = T "GbGeneral"
     $lblFailedAttempts.Text = T "LblFailedAttempts"
     $lblBanTime.Text = T "LblBanTime"
+    if ($cbBanTimePreset) {
+        $prevPresetIdx = $cbBanTimePreset.SelectedIndex
+        $presets = T "BanTimePresets"
+        $cbBanTimePreset.BeginUpdate()
+        $cbBanTimePreset.Items.Clear()
+        foreach ($pr in $presets) { [void]$cbBanTimePreset.Items.Add($pr) }
+        if ($prevPresetIdx -ge 0 -and $prevPresetIdx -lt $cbBanTimePreset.Items.Count) {
+            $cbBanTimePreset.SelectedIndex = $prevPresetIdx
+        }
+        $cbBanTimePreset.EndUpdate()
+    }
     $lblExpireTime.Text = T "LblExpireTime"
     $lblCycleTime.Text = T "LblCycleTime"
     $gbBehavior.Text = T "GbBehavior"
@@ -3060,23 +3618,27 @@ function Update-UILanguage {
     if ($gbAbuseIPDB) {
         $gbAbuseIPDB.Text = T "GbAbuseIPDB"
         $lblAbuseApiKey.Text = T "LblAbuseApiKey"
+        if ($llGetAbuseKey) { $llGetAbuseKey.Text = T "AbuseGetKeyLink" }
         $lblAbuseConfidence.Text = T "LblAbuseConfidence"
         $lblAbuseLimit.Text = T "LblAbuseLimit"
         $chkAbuseAutoReport.Text = T "ChkAbuseAutoReport"
         $btnFetchAbuse.Text = T "BtnFetchAbuse"
+        if ($lblAbuseStatus) { $lblAbuseStatus.Text = T "AbuseStatusReady" }
+        if ($lblAbusePerfHint) { $lblAbusePerfHint.Text = T "AbusePerfHint" }
     }
 
     $btnSaveConfig.Text = T "BtnSaveConfig"
     $btnReloadConfig.Text = T "BtnReloadConfig"
     $btnRestoreBak.Text = T "BtnRestoreBak"
+    Update-SettingsLayout
 
-    $gbWhitelist.Text = T "GbWhitelist"
     $lblWhiteDesc.Text = T "LblWhiteDesc"
     $btnAddLocalIP.Text = T "BtnAddLocalIP"
     $btnAddPublicIP.Text = T "BtnAddPublicIP"
-    $gbBlacklist.Text = T "GbBlacklist"
     $lblBlackDesc.Text = T "LblBlackDesc"
+    if ($btnClearBlacklist) { $btnClearBlacklist.Text = T "BtnClearBlacklist" }
     $btnSaveLists.Text = T "BtnSaveLists"
+    Update-ListsCounters
 
     $rbIPBanLog.Text = T "RbIPBanLog"
     $rbEventLog.Text = T "RbEventLog"
@@ -3170,7 +3732,7 @@ function Init-Tray {
             Start-Sleep -Seconds 1
             Update-ServiceUI
         } catch {
-            [System.Windows.Forms.MessageBox]::Show("Не вдалося запустити службу: $_", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgSvcStartErr"), $_), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
         }
     })
 
@@ -3181,7 +3743,7 @@ function Init-Tray {
             Start-Sleep -Seconds 1
             Update-ServiceUI
         } catch {
-            [System.Windows.Forms.MessageBox]::Show("Не вдалося зупинити службу: $_", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgSvcStopErr"), $_), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
         }
     })
 
@@ -3242,18 +3804,40 @@ function Init-Tray {
         }
     })
 
-    # Фоновий таймер моніторингу статусу та нових блокувань (кожні 10 сек)
+    # Фоновий таймер моніторингу статусу та нових блокувань (кожні 15 сек; опитує Firewall тільки при змінах БД/логу або кожні 60с)
     $script:TrayMonitorTimer = New-Object System.Windows.Forms.Timer
-    $script:TrayMonitorTimer.Interval = 10000
+    $script:TrayMonitorTimer.Interval = 15000
     $script:TrayMonitorTimer.Add_Tick({
         try {
+            $script:TrayTickCounter++
+            $path = Get-IPBanPath
+            $dbPath = Join-Path $path "ipban.sqlite"
+            $logPath = Join-Path $path "logfile.txt"
+            $curDbUtc = if (Test-Path $dbPath) { (Get-Item $dbPath -ErrorAction SilentlyContinue).LastWriteTimeUtc } else { [DateTime]::MinValue }
+            $curLogUtc = if (Test-Path $logPath) { (Get-Item $logPath -ErrorAction SilentlyContinue).LastWriteTimeUtc } else { [DateTime]::MinValue }
+
+            $needQuery = ($script:PreviousBannedCount -lt 0) -or
+                         ($curDbUtc -ne $script:LastDbWriteUtc) -or
+                         ($curLogUtc -ne $script:LastLogWriteUtc) -or
+                         (($script:TrayTickCounter % 4) -eq 0)
+
+            if (-not $needQuery) {
+                Update-TrayIndicator
+                return
+            }
+
+            $script:LastDbWriteUtc = $curDbUtc
+            $script:LastLogWriteUtc = $curLogUtc
+
             $ips = Get-FirewallBannedIPs
             $script:LastBannedIPs = $ips
             $blockCount = @($ips | Where-Object { $_.ActionType -eq "Block" }).Count
             if ($script:PreviousBannedCount -ge 0 -and $blockCount -gt $script:PreviousBannedCount) {
+                $script:CachedBanTimesMap = Get-IPBanTimesMap
                 $diff = $blockCount - $script:PreviousBannedCount
                 $script:AlertActive = $true
-                Update-TrayIndicator -forceState "Alert" -alertMessage "УВАГА: Заблоковано нових IP-адрес: +$diff! (Загалом: $blockCount)"
+                $bMsg = [string]::Format((T "TrayBalloonAlert"), $diff, $blockCount)
+                Update-TrayIndicator -forceState "Alert" -alertMessage $bMsg
                 if ($script:AlertResetTimer) { $script:AlertResetTimer.Stop(); $script:AlertResetTimer.Dispose() }
                 $script:AlertResetTimer = New-Object System.Windows.Forms.Timer
                 $script:AlertResetTimer.Interval = 15000
@@ -3264,7 +3848,7 @@ function Init-Tray {
                 })
                 $script:AlertResetTimer.Start()
 
-                # Якщо ввімкнено авто-репорт в AbuseIPDB
+                # Якщо ввімкнено авто-репорт в AbuseIPDB (виконується асинхронно)
                 try {
                     $ips | Where-Object { $_.ActionType -eq "Block" -and $_.IPAddress -notlike "255.255.255.255*" } | ForEach-Object {
                         Send-AbuseIPDBReport -ip $_.IPAddress
@@ -3317,30 +3901,30 @@ function Update-TrayIndicator {
     }
 
     $tipText = if ($targetState -eq "Alert") {
-        "IPBan: ⚠ УВАГА! Нове блокування / загроза!"
+        T "TrayTipAlert"
     } elseif ($svcStatus -eq "Running") {
-        "IPBan: Захист активний | Заблоковано: $blockCount IP"
+        [string]::Format((T "TrayTipRunning"), $blockCount)
     } elseif ($svcStatus -eq "Stopped") {
-        "IPBan: Службу зупинено!"
+        T "TrayTipStopped"
     } else {
-        "IPBan: Служба не встановлена"
+        T "TrayTipNotInstalled"
     }
     if ($tipText.Length -gt 63) { $tipText = $tipText.Substring(0, 60) + "..." }
     $script:TrayIcon.Text = $tipText
 
     if ($script:tmiStatus) {
         if ($svcStatus -eq "Running") {
-            $script:tmiStatus.Text = "Статус: 🟢 Працює (Running)"
+            $script:tmiStatus.Text = T "TrayMenuRunning"
             $script:tmiStart.Enabled = $false
             $script:tmiStop.Enabled = $true
             $script:tmiRestart.Enabled = $true
         } elseif ($svcStatus -eq "Stopped") {
-            $script:tmiStatus.Text = "Статус: 🔴 Зупинено (Stopped)"
+            $script:tmiStatus.Text = T "TrayMenuStopped"
             $script:tmiStart.Enabled = $true
             $script:tmiStop.Enabled = $false
             $script:tmiRestart.Enabled = $false
         } else {
-            $script:tmiStatus.Text = "Статус: ⚪ Не встановлено"
+            $script:tmiStatus.Text = T "TrayMenuNotInstalled"
             $script:tmiStart.Enabled = $false
             $script:tmiStop.Enabled = $false
             $script:tmiRestart.Enabled = $false
@@ -3348,7 +3932,7 @@ function Update-TrayIndicator {
     }
 
     if ($script:tmiBannedCount) {
-        $script:tmiBannedCount.Text = "Заблоковано в брандмауері: $blockCount IP"
+        $script:tmiBannedCount.Text = [string]::Format((T "TrayMenuBanned"), $blockCount)
     }
 
     if ($alertMessage) {
@@ -3428,9 +4012,13 @@ function Refresh-BannedIPs {
     $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
     try {
         $script:LastBannedIPs = Get-FirewallBannedIPs
+        $script:CachedBanTimesMap = Get-IPBanTimesMap
         Filter-BannedGrid
         Update-StatsUI
         if ($script:GeoIPPending.Count -gt 0) {
+            if ($script:GeoIPTimer -and $script:GeoIPConsecutiveFails -lt 3) {
+                $script:GeoIPTimer.Interval = 350
+            }
             Resolve-NextPendingGeoIP
         }
         $blockCount = @($script:LastBannedIPs | Where-Object { $_.ActionType -eq "Block" }).Count
@@ -3442,7 +4030,7 @@ function Refresh-BannedIPs {
         if ($script:PreviousBannedCount -ge 0 -and $blockCount -gt $script:PreviousBannedCount) {
             $diff = $blockCount - $script:PreviousBannedCount
             $script:AlertActive = $true
-            $alertMsg = if ($script:CurrentLang -eq "EN") { "IPBan banned new IP addresses: +$diff! (Local total: $blockCount)" } else { "IPBan заблокував нових адрес: +$diff! (Локально: $blockCount)" }
+            $alertMsg = [string]::Format((T "AlertNewBans"), $diff, $blockCount)
             Update-TrayIndicator -forceState "Alert" -alertMessage $alertMsg
             if ($script:AlertResetTimer) { $script:AlertResetTimer.Stop(); $script:AlertResetTimer.Dispose() }
             $script:AlertResetTimer = New-Object System.Windows.Forms.Timer
@@ -3458,15 +4046,13 @@ function Refresh-BannedIPs {
         }
         $script:PreviousBannedCount = $blockCount
     } catch {
-        $errMsg = if ($script:CurrentLang -eq "EN") { "Error loading rules: $_" } else { "Помилка завантаження правил: $_" }
-        $statusLabel.Text = $errMsg
+        $statusLabel.Text = [string]::Format((T "StatusRulesError"), $_)
     } finally {
         $form.Cursor = [System.Windows.Forms.Cursors]::Default
     }
 }
 
 function Filter-BannedGrid {
-    $dgvBanned.Rows.Clear()
     $filter = $txtSearchBanned.Text.Trim()
     $filterMode = if ($cbRuleFilter -and $cbRuleFilter.SelectedIndex -ge 0) { $cbRuleFilter.SelectedIndex } else { 0 }
 
@@ -3475,88 +4061,94 @@ function Filter-BannedGrid {
     $allowCount = @($allList | Where-Object { $_.ActionType -eq "Allow" }).Count
     $blackCount = @($allList | Where-Object { $_.ActionType -eq "Blacklist" }).Count
 
-    # Отримуємо карту часу блокувань із БД / логів
-    $timesMap = Get-IPBanTimesMap
+    # Використовуємо кешовану карту часу блокувань (без читання логів при кожному вводі символу)
+    if (-not $script:CachedBanTimesMap -or ($script:CachedBanTimesMap.Count -eq 0 -and $blockCount -gt 0)) {
+        $script:CachedBanTimesMap = Get-IPBanTimesMap
+    }
+    $timesMap = $script:CachedBanTimesMap
 
-    # Фільтруємо записи згідно з вибором
-    $filteredItems = @()
+    # Фільтруємо записи згідно з вибором через List[object]
+    $filteredItems = New-Object 'System.Collections.Generic.List[object]'
     foreach ($item in $allList) {
         if ($filterMode -eq 0 -and $item.ActionType -ne "Block") { continue }
         if ($filterMode -eq 1 -and $item.ActionType -ne "Allow") { continue }
         if ($filterMode -eq 2 -and $item.ActionType -ne "Blacklist") { continue }
 
         if ([string]::IsNullOrEmpty($filter) -or $item.IPAddress.Contains($filter) -or $item.RuleName.Contains($filter)) {
-            $filteredItems += $item
+            $filteredItems.Add($item)
         }
     }
 
     # Сортуємо список: найновіші блокування (за датою BanDate) зверху
-    $sortedItems = $filteredItems | Sort-Object -Descending {
+    $sortedItems = @($filteredItems | Sort-Object -Descending {
         $clean = $_.IPAddress.Trim().Replace("/255.255.255.255", "").Replace("/32", "")
         $info = $timesMap[$clean]
         if (-not $info) { $info = $timesMap[$_.IPAddress] }
         if ($info -and $info.BanDate) { $info.BanDate } else { [DateTime]::MinValue }
-    }
+    })
 
-    $idx = 1
-    foreach ($item in $sortedItems) {
-        $cleanIp = $item.IPAddress.Trim().Replace("/255.255.255.255", "").Replace("/32", "")
-        $isBlock = ($item.ActionType -eq "Block")
-        $isBlacklist = ($item.ActionType -eq "Blacklist")
+    $dgvBanned.SuspendLayout()
+    try {
+        $dgvBanned.Rows.Clear()
+        $idx = 1
+        foreach ($item in $sortedItems) {
+            $cleanIp = $item.IPAddress.Trim().Replace("/255.255.255.255", "").Replace("/32", "")
+            $isBlock = ($item.ActionType -eq "Block")
+            $isBlacklist = ($item.ActionType -eq "Blacklist")
 
-        $banDateStr = "—"
-        $unbanDateStr = "—"
+            $banDateStr = "—"
+            $unbanDateStr = "—"
 
-        if ($isBlock) {
-            $info = $timesMap[$cleanIp]
-            if (-not $info) { $info = $timesMap[$item.IPAddress] }
+            if ($isBlock) {
+                $info = $timesMap[$cleanIp]
+                if (-not $info) { $info = $timesMap[$item.IPAddress] }
 
-            if ($info -and $info.BanDate) {
-                $banDateStr = $info.BanDate.ToString("dd.MM.yyyy HH:mm:ss")
-                if ($info.UnbanDate) {
-                    $unbanDateStr = $info.UnbanDate.ToString("dd.MM.yyyy HH:mm:ss")
+                if ($info -and $info.BanDate) {
+                    $banDateStr = $info.BanDate.ToString("dd.MM.yyyy HH:mm:ss")
+                    if ($info.UnbanDate) {
+                        $unbanDateStr = $info.UnbanDate.ToString("dd.MM.yyyy HH:mm:ss")
+                    } else {
+                        $durStr = if ($info.Duration) { $info.Duration } else { $script:CurrentBanTimeSetting }
+                        if ($durStr -eq "00:00:00:00" -or $durStr -eq "0.00:00:00") {
+                            $unbanDateStr = (T "BanPermanent")
+                        } else {
+                            try {
+                                $ts = [TimeSpan]::Parse($durStr)
+                                $unbanDateStr = $info.BanDate.Add($ts).ToString("dd.MM.yyyy HH:mm:ss")
+                            } catch {
+                                $unbanDateStr = (T "BanPerConfig")
+                            }
+                        }
+                    }
                 } else {
-                    $durStr = if ($info.Duration) { $info.Duration } else { $script:CurrentBanTimeSetting }
+                    $banDateStr = (T "BanTimeUnknown")
+                    $durStr = $script:CurrentBanTimeSetting
                     if ($durStr -eq "00:00:00:00" -or $durStr -eq "0.00:00:00") {
                         $unbanDateStr = (T "BanPermanent")
                     } else {
-                        try {
-                            $ts = [TimeSpan]::Parse($durStr)
-                            $unbanDateStr = $info.BanDate.Add($ts).ToString("dd.MM.yyyy HH:mm:ss")
-                        } catch {
-                            $unbanDateStr = (T "BanPerConfig")
-                        }
+                        $unbanDateStr = (T "BanPerConfig")
                     }
                 }
+            } elseif ($isBlacklist) {
+                $banDateStr = (T "BlacklistNote")
+                $unbanDateStr = (T "BanPermanent")
             } else {
-                $banDateStr = (T "BanTimeUnknown")
-                $durStr = $script:CurrentBanTimeSetting
-                if ($durStr -eq "00:00:00:00" -or $durStr -eq "0.00:00:00") {
-                    $unbanDateStr = (T "BanPermanent")
+                $banDateStr = (T "WhitelistNote")
+                $unbanDateStr = "—"
+            }
+
+            $countryStr = "—"
+            if ($isBlock -or $isBlacklist) {
+                $geo = Get-IPCountryInfo $cleanIp
+                if ($geo) {
+                    $countryStr = Format-CountryDisplay $geo.Code $geo.Name
                 } else {
-                    $unbanDateStr = (T "BanPerConfig")
+                    $countryStr = (T "ResolvingCountry")
+                    $script:GeoIPPending.Add($cleanIp) | Out-Null
                 }
             }
-        } elseif ($isBlacklist) {
-            $banDateStr = (T "BlacklistNote")
-            $unbanDateStr = (T "BanPermanent")
-        } else {
-            $banDateStr = (T "WhitelistNote")
-            $unbanDateStr = "—"
-        }
 
-        $countryStr = "—"
-        if ($isBlock -or $isBlacklist) {
-            $geo = Get-IPCountryInfo $cleanIp
-            if ($geo) {
-                $countryStr = Format-CountryDisplay $geo.Code $geo.Name
-            } else {
-                $countryStr = (T "ResolvingCountry")
-                $script:GeoIPPending.Add($cleanIp) | Out-Null
-            }
-        }
-
-        $rowIdx = $dgvBanned.Rows.Add(
+            $rowIdx = $dgvBanned.Rows.Add(
                 $idx,
                 $item.IPAddress,
                 $countryStr,
@@ -3566,10 +4158,6 @@ function Filter-BannedGrid {
             $row = $dgvBanned.Rows[$rowIdx]
             $row.Tag = $item.ActionType
 
-            # Розділення кольором:
-            # - блідо-червоний для локально заблокованих
-            # - блідо-фіолетовий/темно-червоний для чорного списку (Blacklist)
-            # - блідо-зелений для білого списку
             if ($isBlock) {
                 $row.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(254, 242, 242)
                 $row.DefaultCellStyle.ForeColor = [System.Drawing.Color]::FromArgb(153, 27, 27)
@@ -3589,6 +4177,9 @@ function Filter-BannedGrid {
 
             $idx++
         }
+    } finally {
+        $dgvBanned.ResumeLayout()
+    }
 
     if ($filterMode -eq 0) {
         if ($blockCount -eq 0) {
@@ -3609,6 +4200,11 @@ function Filter-BannedGrid {
         $lblBannedCount.ForeColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
     }
 }
+
+$script:FontStatsPeakRow = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+$script:FontCard95 = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+$script:FontCard105 = New-Object System.Drawing.Font("Segoe UI", 10.5, [System.Drawing.FontStyle]::Bold)
+$script:FontCard115 = New-Object System.Drawing.Font("Segoe UI", 11.5, [System.Drawing.FontStyle]::Bold)
 
 function Update-StatsUI {
     param([bool]$forceRefreshHeavy = $false)
@@ -3754,7 +4350,7 @@ function Update-StatsUI {
             $row = $dgvTimeStats.Rows[$rIdx]
             $row.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(254, 242, 242)
             $row.DefaultCellStyle.ForeColor = [System.Drawing.Color]::FromArgb(185, 28, 28)
-            $row.DefaultCellStyle.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+            $row.DefaultCellStyle.Font = $script:FontStatsPeakRow
         }
     }
 
@@ -3764,11 +4360,11 @@ function Update-StatsUI {
     $topStr = if ($totalBanned -gt 0) { "$topCountryText ($topCountryShare%)" } else { "—" }
     $lblCardTopCountryVal.Text = $topStr
     if ($topStr.Length -gt 24) {
-        $lblCardTopCountryVal.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+        $lblCardTopCountryVal.Font = $script:FontCard95
     } elseif ($topStr.Length -gt 17) {
-        $lblCardTopCountryVal.Font = New-Object System.Drawing.Font("Segoe UI", 10.5, [System.Drawing.FontStyle]::Bold)
+        $lblCardTopCountryVal.Font = $script:FontCard105
     } else {
-        $lblCardTopCountryVal.Font = New-Object System.Drawing.Font("Segoe UI", 11.5, [System.Drawing.FontStyle]::Bold)
+        $lblCardTopCountryVal.Font = $script:FontCard115
     }
     $lblCardPeakHourVal.Text = if ($maxHourCount -gt 0) { "{0:D2}:00 - {1:D2}:00" -f $peakHour, (($peakHour + 1) % 24) } else { "—" }
 
@@ -4077,8 +4673,9 @@ function Load-ConfigData {
         }
 
         $statusLabel.Text = [string]::Format((T "StatusConfigLoaded"), [System.IO.Path]::GetFileName($configFile))
+        Update-ListsCounters
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("Помилка читання конфігурації: $_", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgConfigReadErr"), $_), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
     }
 }
 
@@ -4090,7 +4687,7 @@ function Save-ConfigData {
         try {
             New-Item -ItemType Directory -Path $configDir -Force | Out-Null
         } catch {
-            [System.Windows.Forms.MessageBox]::Show("Не вдалося створити папку: $configDir`n$_", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgConfigDirErr"), $configDir, $_), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
             return
         }
     }
@@ -4195,7 +4792,7 @@ function Save-ConfigData {
     </Expression>
     <Expression>
       <XPath>(//Data)[3]</XPath>
-      <Regex><![CDATA[\[CLIENTE?\s?:\s?(?<ipaddress>[^\]]+)\]]]></Regex>
+      <Regex><![CDATA[\[CLIENT\s?:\s?(?<ipaddress>[^\]]+)\]]]></Regex>
     </Expression>
   </Expressions>
 </Group>
@@ -4309,6 +4906,10 @@ function Save-ConfigData {
       <XPath>//EventID</XPath>
       <Regex>^100$</Regex>
     </Expression>
+    <Expression>
+      <XPath>//Data</XPath>
+      <Regex><![CDATA[(?<ipaddress>(?:\d{1,3}\.){3}\d{1,3})]]></Regex>
+    </Expression>
   </Expressions>
 </Group>
 '@
@@ -4326,6 +4927,10 @@ function Save-ConfigData {
     <Expression>
       <XPath>//EventID</XPath>
       <Regex>^(1|2)$</Regex>
+    </Expression>
+    <Expression>
+      <XPath>//Data</XPath>
+      <Regex><![CDATA[(?<ipaddress>(?:\d{1,3}\.){3}\d{1,3})]]></Regex>
     </Expression>
   </Expressions>
 </Group>
@@ -4345,6 +4950,10 @@ function Save-ConfigData {
       <XPath>//EventID</XPath>
       <Regex>^(1000|1706)$</Regex>
     </Expression>
+    <Expression>
+      <XPath>//Data</XPath>
+      <Regex><![CDATA[(?<ipaddress>(?:\d{1,3}\.){3}\d{1,3})]]></Regex>
+    </Expression>
   </Expressions>
 </Group>
 '@
@@ -4363,6 +4972,10 @@ function Save-ConfigData {
       <XPath>//EventID</XPath>
       <Regex>^1000$</Regex>
     </Expression>
+    <Expression>
+      <XPath>//Data</XPath>
+      <Regex><![CDATA[(?<ipaddress>(?:\d{1,3}\.){3}\d{1,3})]]></Regex>
+    </Expression>
   </Expressions>
 </Group>
 '@
@@ -4380,6 +4993,10 @@ function Save-ConfigData {
     <Expression>
       <XPath>//EventID</XPath>
       <Regex>^1000$</Regex>
+    </Expression>
+    <Expression>
+      <XPath>//Data</XPath>
+      <Regex><![CDATA[(?<ipaddress>(?:\d{1,3}\.){3}\d{1,3})]]></Regex>
     </Expression>
   </Expressions>
 </Group>
@@ -4409,12 +5026,12 @@ function Save-ConfigData {
         Save-PersistentAppSettings
         $statusLabel.Text = [string]::Format((T "StatusConfigSaved"), $configFile)
 
-        $resp = [System.Windows.Forms.MessageBox]::Show("Налаштування збережено у файл:`n$configFile`n`nБажаєте перезапустити службу IPBan зараз, щоб застосувати зміни?", "Збережено", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+        $resp = [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgConfigSavedPrompt"), $configFile), (T "MsgSavedTitle"), [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
         if ($resp -eq [System.Windows.Forms.DialogResult]::Yes) {
             Restart-ServiceAction
         }
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("Помилка збереження файлу конфігурації: $_", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgConfigSaveErr"), $_), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
     }
 }
 
@@ -4473,7 +5090,7 @@ function Restart-ServiceAction {
         Update-ServiceUI
         $statusLabel.Text = T "StatusServiceRestarted"
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("Помилка перезапуску служби: $_", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgSvcRestartErr"), $_), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
         $statusLabel.Text = T "StatusServiceRestartError"
     } finally {
         $form.Cursor = [System.Windows.Forms.Cursors]::Default
@@ -4493,7 +5110,7 @@ $btnStartService.Add_Click({
         Update-ServiceUI
         $statusLabel.Text = T "StatusServiceStarted"
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("Не вдалося запустити службу: $_", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgSvcStartErr"), $_), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
     }
 })
 
@@ -4505,7 +5122,7 @@ $btnStopService.Add_Click({
         Update-ServiceUI
         $statusLabel.Text = T "StatusServiceStopped"
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("Не вдалося зупинити службу: $_", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgSvcStopErr"), $_), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
     }
 })
 
@@ -4522,7 +5139,7 @@ $btnRefreshAll.Add_Click({
 $btnBrowsePath.Add_Click({
     $fbd = New-Object System.Windows.Forms.FolderBrowserDialog
     $fbd.SelectedPath = $txtInstallPath.Text
-    $fbd.Description = "Виберіть папку встановлення IPBan"
+    $fbd.Description = T "MsgBrowsePathTitle"
     if ($fbd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         $txtInstallPath.Text = $fbd.SelectedPath
         $script:CurrentInstallPath = $fbd.SelectedPath
@@ -4536,7 +5153,7 @@ $btnOpenFolder.Add_Click({
     if (Test-Path $path) {
         [System.Diagnostics.Process]::Start("explorer.exe", $path)
     } else {
-        [System.Windows.Forms.MessageBox]::Show("Папка не існує: $path", "Увага", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgDirNotFound"), $path), (T "MsgWarnTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
     }
 })
 
@@ -4545,17 +5162,31 @@ $btnOpenConfigFile.Add_Click({
     if (Test-Path $cfg) {
         [System.Diagnostics.Process]::Start("notepad.exe", $cfg)
     } else {
-        [System.Windows.Forms.MessageBox]::Show("Файл конфігурації не існує: $cfg", "Увага", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgCfgNotFound"), $cfg), (T "MsgWarnTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
     }
 })
 
-# Tab 1: Banned IPs
-$txtSearchBanned.Add_TextChanged({ Filter-BannedGrid })
+# Tab 1: Banned IPs (з debounce 250мс для пошуку)
+$script:SearchDebounceTimer = New-Object System.Windows.Forms.Timer
+$script:SearchDebounceTimer.Interval = 250
+$script:SearchDebounceTimer.Add_Tick({
+    $script:SearchDebounceTimer.Stop()
+    Filter-BannedGrid
+})
+
+$txtSearchBanned.Add_TextChanged({
+    if ($script:SearchDebounceTimer) {
+        $script:SearchDebounceTimer.Stop()
+        $script:SearchDebounceTimer.Start()
+    } else {
+        Filter-BannedGrid
+    }
+})
 $cbRuleFilter.Add_SelectedIndexChanged({ Filter-BannedGrid })
 
 $btnUnbanSelected.Add_Click({
     if ($dgvBanned.SelectedRows.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show("Оберіть один або декілька рядків з IP для розблокування.", "Увага", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+        [System.Windows.Forms.MessageBox]::Show((T "MsgSelectRowsUnban"), (T "MsgWarnTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
         return
     }
 
@@ -4571,18 +5202,18 @@ $btnUnbanSelected.Add_Click({
     }
 
     if ($whitelistIps.Count -gt 0 -and $ipsToUnban.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show("Обрані IP ($($whitelistIps -join ', ') ) знаходяться у Білому списку (дозволено), а не в блокуванні!`n`nЩоб прибрати адресу з білого списку, перейдіть на вкладку 'Білий / Чорний списки'.", "Інформація", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgWhitelistSelectedInfo"), ($whitelistIps -join ', ')), (T "MsgInfoTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
         return
     }
 
     if ($ipsToUnban.Count -gt 0) {
-        $msg = "Ви впевнені, що хочете розблокувати наступні IP ($($ipsToUnban.Count)):`n`n" + ($ipsToUnban -join ", ")
-        $ans = [System.Windows.Forms.MessageBox]::Show($msg, "Підтвердження розблокування", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+        $msg = [string]::Format((T "MsgConfirmUnbanBody"), $ipsToUnban.Count, ($ipsToUnban -join ", "))
+        $ans = [System.Windows.Forms.MessageBox]::Show($msg, (T "MsgConfirmUnbanTitle"), [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
         if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
             foreach ($ip in $ipsToUnban) {
                 Unban-IPAddress -ip $ip
             }
-            [System.Windows.Forms.MessageBox]::Show("Запит на розблокування відправлено до IPBan та брандмауера!", "Успіх", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+            [System.Windows.Forms.MessageBox]::Show((T "MsgUnbanSent"), (T "MsgSuccessTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
             Start-Sleep -Milliseconds 500
             Refresh-BannedIPs
         }
@@ -4591,50 +5222,55 @@ $btnUnbanSelected.Add_Click({
 
 $btnManualBan.Add_Click({
     $inputForm = New-Object System.Windows.Forms.Form
-    $inputForm.Text = "Ручне блокування IP-адреси"
-    $inputForm.Size = New-Object System.Drawing.Size(420, 200)
+    $inputForm.Text = T "ManualBanTitle"
+    $inputForm.Size = New-Object System.Drawing.Size(440, 200)
     $inputForm.StartPosition = "CenterParent"
     $inputForm.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
     $inputForm.MaximizeBox = $false
     $inputForm.MinimizeBox = $false
 
     $lblInput = New-Object System.Windows.Forms.Label
-    $lblInput.Text = "Введіть IP-адресу для негайного блокування:"
+    $lblInput.Text = T "ManualBanPrompt"
     $lblInput.Location = New-Object System.Drawing.Point(20, 20)
     $lblInput.AutoSize = $true
     $inputForm.Controls.Add($lblInput)
 
     $txtInputIP = New-Object System.Windows.Forms.TextBox
     $txtInputIP.Location = New-Object System.Drawing.Point(20, 50)
-    $txtInputIP.Size = New-Object System.Drawing.Size(360, 25)
+    $txtInputIP.Size = New-Object System.Drawing.Size(380, 25)
     $inputForm.Controls.Add($txtInputIP)
 
     $btnOk = New-Object System.Windows.Forms.Button
-    $btnOk.Text = "Заблокувати"
+    $btnOk.Text = T "ManualBanBtn"
     $btnOk.DialogResult = [System.Windows.Forms.DialogResult]::OK
-    $btnOk.Location = New-Object System.Drawing.Point(180, 100)
-    $btnOk.Size = New-Object System.Drawing.Size(100, 30)
+    $btnOk.Location = New-Object System.Drawing.Point(190, 100)
+    $btnOk.Size = New-Object System.Drawing.Size(105, 30)
     $inputForm.Controls.Add($btnOk)
 
     $btnCancel = New-Object System.Windows.Forms.Button
-    $btnCancel.Text = "Скасувати"
+    $btnCancel.Text = T "BtnCancel"
     $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-    $btnCancel.Location = New-Object System.Drawing.Point(290, 100)
-    $btnCancel.Size = New-Object System.Drawing.Size(90, 30)
+    $btnCancel.Location = New-Object System.Drawing.Point(305, 100)
+    $btnCancel.Size = New-Object System.Drawing.Size(95, 30)
     $inputForm.Controls.Add($btnCancel)
     $inputForm.AcceptButton = $btnOk
 
-    if ($inputForm.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-        $ipToBlock = $txtInputIP.Text.Trim()
-        if ($ipToBlock) {
-            Ban-IPAddressManual -ip $ipToBlock
-            Refresh-BannedIPs
+    try {
+        if ($inputForm.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
+            $ipToBlock = $txtInputIP.Text.Trim()
+            if ($ipToBlock) {
+                if (Ban-IPAddressManual -ip $ipToBlock) {
+                    Refresh-BannedIPs
+                }
+            }
         }
+    } finally {
+        $inputForm.Dispose()
     }
 })
 
 $btnUnbanAll.Add_Click({
-    $confirm = [System.Windows.Forms.MessageBox]::Show("УВАГА! Ви дійсно хочете розблокувати ВСІ локально заблоковані IP-адреси у правилах IPBan?`n`nПравила Білого списку (Whitelist) та Чорного списку (Blacklist) НЕ будуть видалені.", "Очищення локальних блокувань", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
+    $confirm = [System.Windows.Forms.MessageBox]::Show((T "ConfirmUnbanAllBody"), (T "ConfirmUnbanAllTitle"), [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
     if ($confirm -eq [System.Windows.Forms.DialogResult]::Yes) {
         try {
             $allBannedIps = @($script:LastBannedIPs | Where-Object { $_.ActionType -eq "Block" -and $_.IPAddress -notlike "255.255.255.255*" } | ForEach-Object { $_.IPAddress })
@@ -4661,10 +5297,10 @@ $btnUnbanAll.Add_Click({
                     $allBannedIps | Set-Content -Path $unbanFile -Encoding UTF8
                 }
             }
-            [System.Windows.Forms.MessageBox]::Show("Всі локальні правила блокування успішно очищено!", "Успіх", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+            [System.Windows.Forms.MessageBox]::Show((T "MsgUnbanAllDone"), (T "MsgSuccessTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
             Refresh-BannedIPs
         } catch {
-            [System.Windows.Forms.MessageBox]::Show("Помилка очищення: $_", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgUnbanAllErr"), $_), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
         }
     }
 })
@@ -4676,23 +5312,23 @@ $btnExportBanned.Add_Click({
     if ($sfd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         try {
             $isCsv = $sfd.FileName.EndsWith(".csv", [System.StringComparison]::OrdinalIgnoreCase)
-            $exportList = @()
+            $exportList = New-Object 'System.Collections.Generic.List[string]'
             if ($isCsv) {
-                $exportList += "Index,IPAddress,Country,BanDate,UnbanDate,Type"
+                $exportList.Add("Index,IPAddress,Country,BanDate,UnbanDate,Type")
                 for ($r = 0; $r -lt $dgvBanned.Rows.Count; $r++) {
                     $row = $dgvBanned.Rows[$r]
-                    $exportList += "$($row.Cells['Index'].Value),`"$($row.Cells['IPAddress'].Value)`",`"$($row.Cells['Country'].Value)`",`"$($row.Cells['BanDate'].Value)`",`"$($row.Cells['UnbanDate'].Value)`",`"$($row.Tag)`""
+                    $exportList.Add("$($row.Cells['Index'].Value),`"$($row.Cells['IPAddress'].Value)`",`"$($row.Cells['Country'].Value)`",`"$($row.Cells['BanDate'].Value)`",`"$($row.Cells['UnbanDate'].Value)`",`"$($row.Tag)`"")
                 }
             } else {
                 for ($r = 0; $r -lt $dgvBanned.Rows.Count; $r++) {
                     $row = $dgvBanned.Rows[$r]
-                    $exportList += "$($row.Cells['IPAddress'].Value)`t$($row.Cells['Country'].Value)`t$($row.Cells['BanDate'].Value)`t$($row.Cells['UnbanDate'].Value)"
+                    $exportList.Add("$($row.Cells['IPAddress'].Value)`t$($row.Cells['Country'].Value)`t$($row.Cells['BanDate'].Value)`t$($row.Cells['UnbanDate'].Value)")
                 }
             }
             $exportList | Set-Content -Path $sfd.FileName -Encoding UTF8
-            [System.Windows.Forms.MessageBox]::Show("Список успішно збережено у файл!`n$($sfd.FileName)", "Експорт завершено", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+            [System.Windows.Forms.MessageBox]::Show([string]::Format((T "ExportSuccess"), $sfd.FileName), (T "ExportTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
         } catch {
-            [System.Windows.Forms.MessageBox]::Show("Помилка експорту: $_", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            [System.Windows.Forms.MessageBox]::Show([string]::Format((T "ExportError"), $_), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
         }
     }
 })
@@ -4715,32 +5351,30 @@ $miWhitelist.Add_Click({
         $current = $txtWhitelist.Text.Trim()
         if ($current -notmatch [regex]::Escape($ip)) {
             if ($current) { $txtWhitelist.Text += "`r`n$ip" } else { $txtWhitelist.Text = $ip }
-            $msg = if ($script:CurrentLang -eq "EN") { "IP address $ip added to 'Whitelist' tab. Remember to click 'Save' on the lists tab!" } else { "IP-адресу $ip додано до вкладки 'Білий список'. Не забудьте натиснути 'Зберегти' на вкладці списків!" }
-            $title = if ($script:CurrentLang -eq "EN") { "Added" } else { "Додано" }
-            [System.Windows.Forms.MessageBox]::Show($msg, $title, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+            [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgWhitelistAdded"), $ip), (T "MsgAddedTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
             $tabControl.SelectedTab = $tabLists
         } else {
-            $msg = if ($script:CurrentLang -eq "EN") { "IP $ip is already in the whitelist." } else { "IP $ip вже присутня у білому списку." }
-            $title = if ($script:CurrentLang -eq "EN") { "Information" } else { "Інформація" }
-            [System.Windows.Forms.MessageBox]::Show($msg, $title, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+            [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgWhitelistExists"), $ip), (T "MsgInfoTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
         }
     }
 })
 
 # Tab 2: Settings
 $cbBanTimePreset.Add_SelectedIndexChanged({
-    $sel = $cbBanTimePreset.SelectedItem.ToString()
-    $match = [regex]::Match($sel, "^\d{2}:\d{2}:\d{2}:\d{2}")
-    if ($match.Success) {
-        $txtBanTimeCustom.Text = $match.Value
+    if ($cbBanTimePreset.SelectedItem) {
+        $sel = $cbBanTimePreset.SelectedItem.ToString()
+        $match = [regex]::Match($sel, "^\d{2}:\d{2}:\d{2}:\d{2}")
+        if ($match.Success) {
+            $txtBanTimeCustom.Text = $match.Value
+        }
     }
 })
 
 $btnSaveConfig.Add_Click({ Save-ConfigData })
 $btnReloadConfig.Add_Click({ Load-ConfigData })
 
-# Автоматичне збереження налаштувань при зміні
-$txtAbuseApiKey.Add_TextChanged({ Save-PersistentAppSettings })
+# Збереження налаштувань (для текстового поля API Key — при втраті фокусу, щоб не писати на диск на кожну літеру)
+$txtAbuseApiKey.Add_Leave({ Save-PersistentAppSettings })
 $numAbuseConfidence.Add_ValueChanged({ Save-PersistentAppSettings })
 $numAbuseLimit.Add_ValueChanged({ Save-PersistentAppSettings })
 $chkAbuseAutoReport.Add_CheckedChanged({ Save-PersistentAppSettings })
@@ -4749,16 +5383,17 @@ $chkStartInTray.Add_CheckedChanged({ Save-PersistentAppSettings })
 $btnFetchAbuse.Add_Click({
     $apiKey = $txtAbuseApiKey.Text.Trim()
     if (-not $apiKey) {
-        [System.Windows.Forms.MessageBox]::Show("Введіть API Ключ AbuseIPDB для завантаження бази.`nКлюч можна отримати безкоштовно на https://www.abuseipdb.com/account/api", "Потрібен API Ключ", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        [System.Windows.Forms.MessageBox]::Show((T "AbuseNeedKeyMsg"), (T "AbuseNeedKeyTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
         return
     }
 
+    Save-PersistentAppSettings
     $btnFetchAbuse.Enabled = $false
-    $lblAbuseStatus.Text = "⏳ Завантаження чорного списку з AbuseIPDB..."
+    $lblAbuseStatus.Text = T "AbuseDownloading"
     [System.Windows.Forms.Application]::DoEvents()
 
     try {
-        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls13
+        Enable-SafeTls
         $conf = [int]$numAbuseConfidence.Value
         $limit = [int]$numAbuseLimit.Value
         $apiUrl = "https://api.abuseipdb.com/api/v2/blacklist?confidenceMinimum=$conf&limit=$limit&plaintext=true"
@@ -4772,7 +5407,6 @@ $btnFetchAbuse.Add_Click({
         $lines = @($res -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$' })
 
         if ($lines.Count -gt 0) {
-            # Додаємо отримані IP до поля Blacklist на вкладці Списків
             $currentBlack = @($txtBlacklist.Lines | ForEach-Object { $_.Trim() } | Where-Object { $_ })
             $blackSet = New-Object 'System.Collections.Generic.HashSet[string]'
             foreach ($ip in $currentBlack) { [void]$blackSet.Add($ip) }
@@ -4785,10 +5419,9 @@ $btnFetchAbuse.Add_Click({
             }
 
             $txtBlacklist.Text = ($blackSet -join "`r`n")
-            $lblAbuseStatus.Text = "✅ Отримано: $($lines.Count) IP (Нових додано: $newCount)"
+            $lblAbuseStatus.Text = [string]::Format((T "AbuseDownloadedFmt"), $lines.Count, $newCount)
             $statusLabel.Text = [string]::Format((T "StatusAbuseDownloaded"), $lines.Count)
 
-            # Зберігаємо оновлений API ключ та налаштування
             try {
                 $regAbuse = "HKCU:\SOFTWARE\IPBanControlCenter\AbuseIPDB"
                 if (-not (Test-Path $regAbuse)) { New-Item -Path $regAbuse -Force | Out-Null }
@@ -4797,18 +5430,18 @@ $btnFetchAbuse.Add_Click({
                 Set-ItemProperty -Path $regAbuse -Name "Limit" -Value $limit -Force
             } catch {}
 
-            $msg = "Успішно завантажено $($lines.Count) активних шкідливих IP-адрес із AbuseIPDB (Confidence: $conf%+)`n`nНових адрес додано у Чорний список: $newCount.`n`nБажаєте зберегти оновлений чорний список у конфігурацію та застосувати блокування зараз?"
-            $ans = [System.Windows.Forms.MessageBox]::Show($msg, "AbuseIPDB Синхронізація", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
+            $msg = [string]::Format((T "AbuseSyncPromptMsg"), $lines.Count, $conf, $newCount)
+            $ans = [System.Windows.Forms.MessageBox]::Show($msg, (T "AbuseSyncPromptTitle"), [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
             if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
                 Save-ConfigData
             }
         } else {
-            $lblAbuseStatus.Text = "⚠️ Відповідь не містить IP-адрес"
-            [System.Windows.Forms.MessageBox]::Show("Сервер AbuseIPDB повернув порожній список. Перевірте ключ або налаштування.", "Увага", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            $lblAbuseStatus.Text = T "AbuseEmptyResp"
+            [System.Windows.Forms.MessageBox]::Show((T "AbuseEmptyMsg"), (T "MsgWarnTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
         }
     } catch {
-        $lblAbuseStatus.Text = "❌ Помилка запиту"
-        [System.Windows.Forms.MessageBox]::Show("Помилка звернення до API AbuseIPDB:`n$($_.Exception.Message)", "Помилка API", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        $lblAbuseStatus.Text = T "AbuseErrorStatus"
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "AbuseApiErrMsg"), $_.Exception.Message), (T "AbuseApiErrTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
     } finally {
         $btnFetchAbuse.Enabled = $true
     }
@@ -4818,18 +5451,21 @@ $btnRestoreBak.Add_Click({
     $cfg = Get-IPBanConfigFile
     $bak = "$cfg.bak"
     if (Test-Path $bak) {
-        $ans = [System.Windows.Forms.MessageBox]::Show("Відновити конфігурацію з $bak ?", "Підтвердження", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+        $ans = [System.Windows.Forms.MessageBox]::Show([string]::Format((T "BakRestoreConfirm"), $bak), (T "MsgConfirmTitle"), [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
         if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
             Copy-Item -Path $bak -Destination $cfg -Force
             Load-ConfigData
-            [System.Windows.Forms.MessageBox]::Show("Конфігурацію відновлено з бекапу!", "Успіх", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+            [System.Windows.Forms.MessageBox]::Show((T "BakRestoreSuccess"), (T "MsgSuccessTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
         }
     } else {
-        [System.Windows.Forms.MessageBox]::Show("Резервної копії не знайдено: $bak", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "BakNotFound"), $bak), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
     }
 })
 
 # Tab 3: Lists (Whitelist / Blacklist)
+$txtWhitelist.Add_TextChanged({ Update-ListsCounters })
+$txtBlacklist.Add_TextChanged({ Update-ListsCounters })
+
 $btnAddLocalIP.Add_Click({
     try {
         $localIPs = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" }).IPAddress
@@ -4839,10 +5475,10 @@ $btnAddLocalIP.Add_Click({
                     if ($txtWhitelist.Text.Trim()) { $txtWhitelist.Text += "`r`n$ip" } else { $txtWhitelist.Text = $ip }
                 }
             }
-            [System.Windows.Forms.MessageBox]::Show("Локальну IP ($($localIPs -join ', ')) додано до списку!", "Додано", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+            [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgLocalIPAdded"), ($localIPs -join ', ')), (T "MsgAddedTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
         }
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("Помилка отримання IP: $_", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgLocalIPErr"), $_), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
     }
 })
 
@@ -4850,20 +5486,76 @@ $btnAddPublicIP.Add_Click({
     $btnAddPublicIP.Enabled = $false
     $statusLabel.Text = T "StatusGettingPublicIP"
     try {
+        Enable-SafeTls
         $wanIP = (Invoke-RestMethod -Uri "https://api.ipify.org" -TimeoutSec 3).Trim()
         if ($wanIP -and $wanIP -match '^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$') {
             if ($txtWhitelist.Text -notmatch [regex]::Escape($wanIP)) {
                 if ($txtWhitelist.Text.Trim()) { $txtWhitelist.Text += "`r`n$wanIP" } else { $txtWhitelist.Text = $wanIP }
-                [System.Windows.Forms.MessageBox]::Show("Зовнішню публічну IP ($wanIP) додано до Whitelist!", "Успіх", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+                [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgPublicIPAdded"), $wanIP), (T "MsgSuccessTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
             } else {
-                [System.Windows.Forms.MessageBox]::Show("Зовнішня IP ($wanIP) вже присутня у списку.", "Інформація", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+                [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgPublicIPExists"), $wanIP), (T "MsgInfoTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
             }
         }
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("Не вдалося автоматично визначити зовнішню IP: $_", "Увага", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgPublicIPErr"), $_), (T "MsgWarnTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
     } finally {
         $btnAddPublicIP.Enabled = $true
         $statusLabel.Text = T "StatusReady"
+    }
+})
+
+$btnClearBlacklist.Add_Click({
+    $ans = [System.Windows.Forms.MessageBox]::Show((T "ConfirmClearBlackMsg"), (T "ConfirmClearBlackTitle"), [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+    if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+
+    $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+    try {
+        $txtBlacklist.Text = ""
+        Update-ListsCounters
+
+        # 1. Очищення Blacklist та BlacklistUrl у ipban.config
+        $configFile = Get-IPBanConfigFile
+        if (Test-Path $configFile) {
+            Copy-Item -Path $configFile -Destination "$configFile.bak" -Force
+            [xml]$xml = Get-Content -Path $configFile -Encoding UTF8 -Raw
+            foreach ($kName in @("Blacklist", "BlacklistUrl")) {
+                $node = $xml.SelectSingleNode("//appSettings/add[@key='$kName']")
+                if ($null -ne $node) { $node.SetAttribute("value", "") }
+            }
+            $xml.Save($configFile)
+        }
+
+        # 2. Видалення правил IPBan_Blacklist* з Брандмауера Windows
+        try {
+            $fw = New-Object -ComObject HNetCfg.FwPolicy2
+            $toRemove = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($r in $fw.Rules) {
+                if ($r.Name -like "IPBan*Blacklist*") { $toRemove.Add($r.Name) }
+            }
+            foreach ($rName in $toRemove) {
+                try { $fw.Rules.Remove($rName) } catch {}
+            }
+        } catch {}
+        try {
+            Remove-NetFirewallRule -DisplayName "IPBan_Blacklist*" -ErrorAction SilentlyContinue
+            Remove-NetFirewallRule -Name "IPBan*Blacklist*" -ErrorAction SilentlyContinue
+        } catch {}
+
+        # 3. Перезапуск служби якщо активна
+        if ((Get-IPBanServiceStatus) -eq "Running") {
+            try {
+                Restart-Service -Name $script:ServiceName -Force -ErrorAction SilentlyContinue
+                Start-Sleep -Milliseconds 700
+            } catch {}
+        }
+
+        Update-ServiceUI
+        Refresh-BannedIPs
+        [System.Windows.Forms.MessageBox]::Show((T "MsgBlackCleared"), (T "MsgSuccessTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgUnbanAllErr"), $_), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+    } finally {
+        $form.Cursor = [System.Windows.Forms.Cursors]::Default
     }
 })
 
@@ -4880,14 +5572,14 @@ $btnClearLog.Add_Click({
     $path = Get-IPBanPath
     $logFile = Join-Path $path "logfile.txt"
     if (Test-Path $logFile) {
-        $ans = [System.Windows.Forms.MessageBox]::Show("Ви дійсно хочете очистити logfile.txt?", "Очищення логу", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+        $ans = [System.Windows.Forms.MessageBox]::Show((T "ConfirmClearLogMsg"), (T "ConfirmClearLogTitle"), [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
         if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
             try {
                 Clear-Content -Path $logFile -Force
                 $txtIPBanLog.Text = ""
                 $statusLabel.Text = T "StatusLogCleared"
             } catch {
-                [System.Windows.Forms.MessageBox]::Show("Не вдалося очистити лог: $_", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+                [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgLogClearErr"), $_), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
             }
         }
     }
@@ -4931,9 +5623,10 @@ if ($lblZoomLog) {
 $miEventBan.Add_Click({
     if ($dgvEventLog.SelectedRows.Count -gt 0) {
         $ip = $dgvEventLog.SelectedRows[0].Cells["IPAddress"].Value.ToString()
-        if ($ip -and $ip -notlike "*Локальн*") {
-            Ban-IPAddressManual -ip $ip
-            Refresh-BannedIPs
+        if ($ip -and $ip -ne (T "LogonLocalProcess")) {
+            if (Ban-IPAddressManual -ip $ip) {
+                Refresh-BannedIPs
+            }
         }
     }
 })
@@ -4941,7 +5634,7 @@ $miEventBan.Add_Click({
 $miEventWhite.Add_Click({
     if ($dgvEventLog.SelectedRows.Count -gt 0) {
         $ip = $dgvEventLog.SelectedRows[0].Cells["IPAddress"].Value.ToString()
-        if ($ip -and $ip -notlike "*Локальн*") {
+        if ($ip -and $ip -ne (T "LogonLocalProcess")) {
             if ($txtWhitelist.Text.Trim()) { $txtWhitelist.Text += "`r`n$ip" } else { $txtWhitelist.Text = $ip }
             $tabControl.SelectedTab = $tabLists
         }
@@ -4955,11 +5648,11 @@ $miEventCopy.Add_Click({
     }
 })
 
-# Таймер автооновлення логів
+# Таймер автооновлення логів (опитує лише коли вікно відкрите та обрано вкладку логів)
 $script:AutoRefreshTimer = New-Object System.Windows.Forms.Timer
 $script:AutoRefreshTimer.Interval = 5000
 $script:AutoRefreshTimer.Add_Tick({
-    if ($chkAutoRefreshLog.Checked) {
+    if ($chkAutoRefreshLog.Checked -and $form -and $form.Visible -and -not $form.IsDisposed -and $tabControl.SelectedTab -eq $tabLogs) {
         Refresh-LogsView
     }
 })
@@ -4980,9 +5673,9 @@ $btnSetupAudit.Add_Click({
         & auditpol.exe /set /category:"{69979849-797A-11D9-BED3-505054503030}" /success:enable /failure:enable
         & auditpol.exe /set /category:"{69979850-797A-11D9-BED3-505054503030}" /success:enable /failure:enable
         Update-ServiceUI
-        [System.Windows.Forms.MessageBox]::Show("Аудит успішних та невдалих спроб входу успішно увімкнено!", "Успіх", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+        [System.Windows.Forms.MessageBox]::Show((T "MsgAuditEnabled"), (T "MsgSuccessTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("Помилка налаштування аудиту: $_`nПереконайтеся, що програму запущено з правами адміністратора.", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgAuditErr"), $_), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
     } finally {
         $form.Cursor = [System.Windows.Forms.Cursors]::Default
         $statusLabel.Text = T "StatusReady"
@@ -4997,8 +5690,8 @@ $btnInstallLocal.Add_Click({
 
     if (-not $zipPath -or -not (Test-Path $zipPath)) {
         $ofd = New-Object System.Windows.Forms.OpenFileDialog
-        $ofd.Filter = "IPBan Zip Архів (*.zip)|*.zip|Всі файли (*.*)|*.*"
-        $ofd.Title = "Оберіть архів інсталятора IPBan для встановлення"
+        $ofd.Filter = T "ZipFilter"
+        $ofd.Title = T "ZipTitleInstall"
         if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             $zipPath = $ofd.FileName
             $script:LocalZipBackup = $zipPath
@@ -5014,7 +5707,7 @@ $btnInstallLocal.Add_Click({
         $txtInstallPath.Text = $destPath
     }
 
-    $confirm = [System.Windows.Forms.MessageBox]::Show("Встановити IPBan з архіву:`n`"$zipPath`"`nу папку:`n`"$destPath`"?`n`nБуде налаштовано службу IPBan та аудит Windows.", "Підтвердження інсталяції", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+    $confirm = [System.Windows.Forms.MessageBox]::Show([string]::Format((T "ConfirmInstallLocalMsg"), $zipPath, $destPath), (T "ConfirmInstallLocalTitle"), [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
     if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) { return }
 
     $statusLabel.Text = T "StatusInstallLocal"
@@ -5026,9 +5719,9 @@ $btnInstallLocal.Add_Click({
         Load-ConfigData
         Refresh-BannedIPs
 
-        [System.Windows.Forms.MessageBox]::Show("IPBan успішно встановлено та запущено як службу Windows!", "Інсталяція завершена", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+        [System.Windows.Forms.MessageBox]::Show((T "MsgInstallDoneMsg"), (T "MsgInstallDoneTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("Помилка під час встановлення: $_", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgInstallErr"), $_), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
     } finally {
         $form.Cursor = [System.Windows.Forms.Cursors]::Default
         $statusLabel.Text = T "StatusReady"
@@ -5043,15 +5736,15 @@ $btnInstallWeb.Add_Click({
     }
 
     $confirm = [System.Windows.Forms.MessageBox]::Show(
-        "Завантажити найновішу версію IPBan з офіційного GitHub та встановити у папку:`n`"$destPath`"?`n`nБуде завантажено інсталяційний архів, налаштовано службу Windows та активовано аудит невдалих спроб входу.",
-        "Встановлення IPBan з GitHub",
+        [string]::Format((T "ConfirmInstallWebMsg"), $destPath),
+        (T "InstallWebTitle"),
         [System.Windows.Forms.MessageBoxButtons]::YesNo,
         [System.Windows.Forms.MessageBoxIcon]::Question
     )
     if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) { return }
 
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = "Встановлення IPBan з GitHub"
+    $dlg.Text = T "InstallWebTitle"
     $dlg.Size = New-Object System.Drawing.Size(520, 185)
     $dlg.StartPosition = "CenterParent"
     $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
@@ -5061,7 +5754,7 @@ $btnInstallWeb.Add_Click({
     $dlg.TopMost = $true
 
     $lblProgress = New-Object System.Windows.Forms.Label
-    $lblProgress.Text = "Отримання інформації про реліз з GitHub..."
+    $lblProgress.Text = T "InstallWebFetching"
     $lblProgress.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
     $lblProgress.Location = New-Object System.Drawing.Point(20, 18)
     $lblProgress.Size = New-Object System.Drawing.Size(465, 24)
@@ -5076,7 +5769,7 @@ $btnInstallWeb.Add_Click({
     $dlg.Controls.Add($pb)
 
     $lblDetails = New-Object System.Windows.Forms.Label
-    $lblDetails.Text = "З'єднання з сервером GitHub..."
+    $lblDetails.Text = T "InstallWebConnecting"
     $lblDetails.Font = New-Object System.Drawing.Font("Segoe UI", 8.5)
     $lblDetails.Location = New-Object System.Drawing.Point(20, 80)
     $lblDetails.Size = New-Object System.Drawing.Size(465, 20)
@@ -5090,7 +5783,7 @@ $btnInstallWeb.Add_Click({
     $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
 
     try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Enable-SafeTls
 
         $arch = if ([System.Environment]::Is64BitOperatingSystem) { "x64" } else { "x86" }
         $downloadUrl = $null
@@ -5136,8 +5829,8 @@ $btnInstallWeb.Add_Click({
         }
         $targetZip = Join-Path $saveDir $zipFileName
 
-        $lblProgress.Text = "Завантаження IPBan v$versionTag..."
-        $lblDetails.Text = "Підготовка до завантаження $zipFileName..."
+        $lblProgress.Text = [string]::Format((T "InstallWebDownloading"), $versionTag)
+        $lblDetails.Text = [string]::Format((T "InstallWebPrep"), $zipFileName)
         [System.Windows.Forms.Application]::DoEvents()
 
         # 2. Завантаження через WebClient з відображенням прогресу
@@ -5151,7 +5844,7 @@ $btnInstallWeb.Add_Click({
             $pb.Value = [Math]::Min(100, [Math]::Max(0, $e.ProgressPercentage))
             $recMB = [Math]::Round($e.BytesReceived / 1MB, 1)
             $totMB = [Math]::Round($e.TotalBytesToReceive / 1MB, 1)
-            $lblDetails.Text = "Завантажено: $recMB MB з $totMB MB ($($e.ProgressPercentage)%)"
+            $lblDetails.Text = [string]::Format((T "InstallWebProgress"), $recMB, $totMB, $e.ProgressPercentage)
             [System.Windows.Forms.Application]::DoEvents()
         })
 
@@ -5175,7 +5868,7 @@ $btnInstallWeb.Add_Click({
         $script:LocalZipBackup = $targetZip
 
         # 3. Інсталяція
-        $lblProgress.Text = "Встановлення та реєстрація служби IPBan..."
+        $lblProgress.Text = T "InstallWebRegistering"
         $pb.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
         [System.Windows.Forms.Application]::DoEvents()
 
@@ -5188,16 +5881,16 @@ $btnInstallWeb.Add_Click({
         Refresh-BannedIPs
 
         [System.Windows.Forms.MessageBox]::Show(
-            "IPBan v$versionTag успішно завантажено та встановлено у:`n$destPath`n`nСлужбу запущено, аудит безпеки активовано!",
-            "Інсталяція завершена",
+            [string]::Format((T "InstallWebDoneMsg"), $versionTag, $destPath),
+            (T "MsgInstallDoneTitle"),
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Information
         )
     } catch {
         if ($dlg) { $dlg.Close() }
         [System.Windows.Forms.MessageBox]::Show(
-            "Помилка під час завантаження або встановлення IPBan:`n$_`n`nПеревірте інтернет-з'єднання та запуск програми від імені адміністратора.",
-            "Помилка встановлення",
+            [string]::Format((T "InstallWebErrMsg"), $_),
+            (T "InstallWebErrTitle"),
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Error
         )
@@ -5209,7 +5902,7 @@ $btnInstallWeb.Add_Click({
 })
 
 $btnUninstall.Add_Click({
-    $confirm = [System.Windows.Forms.MessageBox]::Show("УВАГА! Ви дійсно бажаєте зупинити та видалити службу IPBan?", "Видалення IPBan", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
+    $confirm = [System.Windows.Forms.MessageBox]::Show((T "ConfirmUninstallSvcMsg"), (T "ConfirmUninstallSvcTitle"), [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
     if ($confirm -eq [System.Windows.Forms.DialogResult]::Yes) {
         try {
             if (Get-Service $script:ServiceName -ErrorAction SilentlyContinue) {
@@ -5217,9 +5910,9 @@ $btnUninstall.Add_Click({
                 & sc.exe delete $script:ServiceName
             }
             Update-ServiceUI
-            [System.Windows.Forms.MessageBox]::Show("Службу IPBan видалено із системи.", "Видалено", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+            [System.Windows.Forms.MessageBox]::Show((T "MsgUninstallSvcDone"), (T "MsgUninstallSvcDoneTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
         } catch {
-            [System.Windows.Forms.MessageBox]::Show("Помилка видалення служби: $_", "Помилка", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            [System.Windows.Forms.MessageBox]::Show([string]::Format((T "MsgUninstallSvcErr"), $_), (T "MsgErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
         }
     }
 })
@@ -5233,59 +5926,109 @@ $llWiki.Add_LinkClicked({
 })
 
 function Check-AppUpdate([bool]$silentIfLatest = $false) {
+    if ($script:UpdateAsyncHandle) { return }
+    $script:UpdateAsyncSilent = $silentIfLatest
     try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
-        $headers = @{ "User-Agent" = "IPBanControlCenter-Updater" }
-        $apiUrl = "https://api.github.com/repos/MeXaHiK-7/IPBanGUI/releases/latest"
-        $rel = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 10
-
-        $latestTag = $rel.tag_name # e.g. "v2.2.0"
-        $currentTag = $script:AppVersion # e.g. "v2.2.0"
-
-        $parseVer = {
-            param([string]$t)
-            $clean = $t.TrimStart("v").Trim()
-            $parts = $clean.Split(".")
-            $major = if ($parts.Length -ge 1) { [int]$parts[0] } else { 0 }
-            $minor = if ($parts.Length -ge 2) { [int]$parts[1] } else { 0 }
-            $build = if ($parts.Length -ge 3) { [int]$parts[2] } else { 0 }
-            return New-Object System.Version($major, $minor, $build)
-        }
-
-        $vLatest = & $parseVer $latestTag
-        $vCurrent = & $parseVer $currentTag
-
-        if ($vLatest -gt $vCurrent) {
-            $msg = [string]::Format((T "UpdateAvailableMsg"), $latestTag, $currentTag)
-            $title = [string]::Format((T "UpdateAvailableTitle"), $latestTag)
-            $ans = [System.Windows.Forms.MessageBox]::Show($form, $msg, $title, [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
-            if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
-                $targetUrl = if ($rel.html_url) { $rel.html_url } else { "https://github.com/MeXaHiK-7/IPBanGUI/releases" }
-                [System.Diagnostics.Process]::Start($targetUrl)
+        $psUpd = [powershell]::Create()
+        [void]$psUpd.AddScript({
+            $out = @{ Success = $false; LatestTag = $null; HtmlUrl = $null; Error = $null }
+            try {
+                $proto = [System.Net.SecurityProtocolType]::Tls12
+                try { $proto = $proto -bor ([Enum]::Parse([System.Net.SecurityProtocolType], "Tls13")) } catch {}
+                [System.Net.ServicePointManager]::SecurityProtocol = $proto
+                $headers = @{ "User-Agent" = "IPBanControlCenter-Updater" }
+                $apiUrl = "https://api.github.com/repos/MeXaHiK-7/IPBanGUI/releases/latest"
+                $rel = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 10 -ErrorAction Stop
+                $out.Success = $true
+                $out.LatestTag = $rel.tag_name
+                $out.HtmlUrl = $rel.html_url
+            } catch {
+                $out.Error = $_.Exception.Message
             }
-        } else {
-            if (-not $silentIfLatest) {
-                $msg = [string]::Format((T "UpdateLatest"), $currentTag)
-                [System.Windows.Forms.MessageBox]::Show($form, $msg, (T "BtnCheckUpdate"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
-            }
+            return $out
+        })
+        $script:UpdateAsyncPowerShell = $psUpd
+        $script:UpdateAsyncHandle = $psUpd.BeginInvoke()
+
+        if (-not $script:UpdateAsyncPollTimer) {
+            $script:UpdateAsyncPollTimer = New-Object System.Windows.Forms.Timer
+            $script:UpdateAsyncPollTimer.Interval = 250
+            $script:UpdateAsyncPollTimer.Add_Tick({
+                if (-not $script:UpdateAsyncHandle -or -not $script:UpdateAsyncHandle.IsCompleted) { return }
+                $script:UpdateAsyncPollTimer.Stop()
+
+                $resObj = $null
+                try {
+                    $resList = $script:UpdateAsyncPowerShell.EndInvoke($script:UpdateAsyncHandle)
+                    if ($resList -and $resList.Count -gt 0) { $resObj = $resList[0] }
+                } catch {} finally {
+                    try { $script:UpdateAsyncPowerShell.Dispose() } catch {}
+                    $script:UpdateAsyncPowerShell = $null
+                    $script:UpdateAsyncHandle = $null
+                }
+
+                $isSilent = $script:UpdateAsyncSilent
+                if (-not $isSilent) {
+                    $statusLabel.Text = T "StatusReady"
+                    $btnCheckUpdate.Enabled = $true
+                }
+
+                if ($resObj -and $resObj.Success -and $resObj.LatestTag) {
+                    $latestTag = $resObj.LatestTag
+                    $currentTag = $script:AppVersion
+                    $parseVer = {
+                        param([string]$t)
+                        $clean = $t.TrimStart("v").Trim()
+                        $parts = $clean.Split(".")
+                        $major = if ($parts.Length -ge 1) { [int]$parts[0] } else { 0 }
+                        $minor = if ($parts.Length -ge 2) { [int]$parts[1] } else { 0 }
+                        $build = if ($parts.Length -ge 3) { [int]$parts[2] } else { 0 }
+                        return New-Object System.Version($major, $minor, $build)
+                    }
+                    try {
+                        $vLatest = & $parseVer $latestTag
+                        $vCurrent = & $parseVer $currentTag
+                        if ($vLatest -gt $vCurrent) {
+                            $msg = [string]::Format((T "UpdateAvailableMsg"), $latestTag, $currentTag)
+                            $title = [string]::Format((T "UpdateAvailableTitle"), $latestTag)
+                            $ans = [System.Windows.Forms.MessageBox]::Show($form, $msg, $title, [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Information)
+                            if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+                                $targetUrl = if ($resObj.HtmlUrl) { $resObj.HtmlUrl } else { "https://github.com/MeXaHiK-7/IPBanGUI/releases" }
+                                [System.Diagnostics.Process]::Start($targetUrl)
+                            }
+                        } elseif (-not $isSilent) {
+                            $msg = [string]::Format((T "UpdateLatest"), $currentTag)
+                            [System.Windows.Forms.MessageBox]::Show($form, $msg, (T "BtnCheckUpdate"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+                        }
+                    } catch {}
+                } elseif (-not $isSilent) {
+                    $errDetail = if ($resObj -and $resObj.Error) { $resObj.Error } else { "Unknown error" }
+                    [System.Windows.Forms.MessageBox]::Show($form, [string]::Format((T "UpdateErrorMsg"), $errDetail), (T "UpdateErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+                }
+            })
         }
+        $script:UpdateAsyncPollTimer.Start()
     } catch {
         if (-not $silentIfLatest) {
-            [System.Windows.Forms.MessageBox]::Show($form, "Не вдалося перевірити оновлення на GitHub:`n$($_.Exception.Message)", "Помилка оновлення", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            $statusLabel.Text = T "StatusReady"
+            $btnCheckUpdate.Enabled = $true
+            [System.Windows.Forms.MessageBox]::Show($form, [string]::Format((T "UpdateErrorMsg"), $_.Exception.Message), (T "UpdateErrorTitle"), [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
         }
     }
 }
 
 $btnCheckUpdate.Add_Click({
+    $btnCheckUpdate.Enabled = $false
     $statusLabel.Text = T "UpdateChecking"
     Check-AppUpdate -silentIfLatest $false
-    $statusLabel.Text = T "StatusReady"
 })
 
 # Перемикання вкладок
 $tabControl.Add_SelectedIndexChanged({
     if ($tabControl.SelectedTab -eq $tabStats) {
         Update-StatsUI
+    } elseif ($tabControl.SelectedTab -eq $tabSettings) {
+        Update-SettingsLayout
     }
 })
 
@@ -5341,6 +6084,7 @@ function Initialize-App {
 $form.Add_Shown({
     Update-HeaderLayout
     Update-PathPanelLayout
+    Update-SettingsLayout
     Update-ServiceUI
     Refresh-BannedIPs
 
@@ -5370,12 +6114,30 @@ $form.Add_FormClosing({
         $e.Cancel = $true
         $form.Hide()
         if ($script:TrayIcon) {
-            $script:TrayIcon.ShowBalloonTip(2000, "IPBan Control Center", "Програму згорнуто у системний трей. Клікніть значок для відновлення.", [System.Windows.Forms.ToolTipIcon]::Info)
+            $script:TrayIcon.ShowBalloonTip(2000, "IPBan Control Center", (T "TrayBalloonMinimized"), [System.Windows.Forms.ToolTipIcon]::Info)
         }
     } else {
         if ($script:GeoIPTimer) {
             $script:GeoIPTimer.Stop()
             $script:GeoIPTimer.Dispose()
+        }
+        if ($script:GeoIPAsyncPowerShell) {
+            try { $script:GeoIPAsyncPowerShell.Stop(); $script:GeoIPAsyncPowerShell.Dispose() } catch {}
+        }
+        if ($script:UpdateAsyncPollTimer) {
+            $script:UpdateAsyncPollTimer.Stop()
+            $script:UpdateAsyncPollTimer.Dispose()
+        }
+        if ($script:UpdateAsyncPowerShell) {
+            try { $script:UpdateAsyncPowerShell.Stop(); $script:UpdateAsyncPowerShell.Dispose() } catch {}
+        }
+        if ($script:UpdateCheckTimer) {
+            $script:UpdateCheckTimer.Stop()
+            $script:UpdateCheckTimer.Dispose()
+        }
+        if ($script:SearchDebounceTimer) {
+            $script:SearchDebounceTimer.Stop()
+            $script:SearchDebounceTimer.Dispose()
         }
         Save-GeoIPCache
         if ($script:AutoRefreshTimer) {
@@ -5393,6 +6155,10 @@ $form.Add_FormClosing({
         if ($script:TrayIcon) {
             $script:TrayIcon.Visible = $false
             $script:TrayIcon.Dispose()
+        }
+        if ($script:AppMutex) {
+            try { $script:AppMutex.ReleaseMutex() } catch {}
+            try { $script:AppMutex.Dispose() } catch {}
         }
         if ($script:AppContext) {
             $script:AppContext.ExitThread()
@@ -5417,8 +6183,7 @@ $script:AppContext = New-Object System.Windows.Forms.ApplicationContext
 
 if ($script:StartInTray) {
     if ($script:TrayIcon) {
-        $tipMsg = if ($script:CurrentLang -eq "EN") { "IPBan Control Center is running in the background tray." } else { "IPBan Control Center працює у системному треї. Клікніть значок для відкриття." }
-        $script:TrayIcon.ShowBalloonTip(2000, "IPBan Control Center", $tipMsg, [System.Windows.Forms.ToolTipIcon]::Info)
+        $script:TrayIcon.ShowBalloonTip(2000, "IPBan Control Center", (T "TrayBalloonMinimized"), [System.Windows.Forms.ToolTipIcon]::Info)
     }
 } else {
     $form.Show()

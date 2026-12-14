@@ -41,7 +41,7 @@ if (-not $isAdmin) {
 
 $sourceDir = if ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { (Get-Location).Path }
 
-$script:InstallerVersion = "v2.2.5"
+$script:InstallerVersion = "v2.3.0"
 
 # ------------------------------------------------------------------------------
 # Локалізація майстра інсталяції (Multi-Language: UA / EN)
@@ -185,7 +185,9 @@ function Set-SmoothControl {
                     $path.AddArc(($r.Right - $d), ($r.Bottom - $d), $d, $d, 0, 90)
                     $path.AddArc($r.X, ($r.Bottom - $d), $d, $d, 90, 90)
                     $path.CloseFigure()
+                    $oldRegion = $s.Region
                     $s.Region = New-Object System.Drawing.Region($path)
+                    if ($oldRegion) { $oldRegion.Dispose() }
                 }
                 $path.Dispose()
             }
@@ -289,17 +291,20 @@ $cbInstallerLang.Add_SelectedIndexChanged({
     Apply-InstallerLanguage
 })
 
+$script:StepFontBold = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+$script:StepFontRegular = New-Object System.Drawing.Font("Segoe UI", 9.5)
+
 function Update-StepUI([int]$currentStep) {
     for ($i = 0; $i -lt $stepLabels.Count; $i++) {
         if ($i -eq $currentStep) {
             $stepLabels[$i].ForeColor = [System.Drawing.Color]::FromArgb(56, 189, 248) # Голубий активний
-            $stepLabels[$i].Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+            $stepLabels[$i].Font = $script:StepFontBold
         } elseif ($i -lt $currentStep) {
             $stepLabels[$i].ForeColor = [System.Drawing.Color]::FromArgb(34, 197, 94) # Зелений пройдений
-            $stepLabels[$i].Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
+            $stepLabels[$i].Font = $script:StepFontRegular
         } else {
             $stepLabels[$i].ForeColor = [System.Drawing.Color]::FromArgb(100, 116, 139)
-            $stepLabels[$i].Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
+            $stepLabels[$i].Font = $script:StepFontRegular
         }
     }
 }
@@ -853,7 +858,7 @@ function Start-InstallationProcess {
                     if (-not $_.HasExited) { $_.Kill() }
                 } catch {}
             }
-            Get-WmiObject Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | ForEach-Object {
+            Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | ForEach-Object {
                 if ($_.CommandLine -like "*IPBanGUI.ps1*") {
                     try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
                 }
@@ -990,11 +995,26 @@ try {
     [TrayCleaner]::Clean()
 } catch {}
 
-# 2. Зупинка служби захисту IPBan
+# 2. Запитуємо про службу захисту IPBan (за замовчуванням залишаємо працювати)
 try {
     $svc = Get-Service -Name "IPBan" -ErrorAction SilentlyContinue
     if ($svc -and $svc.Status -eq 'Running') {
-        Stop-Service -Name "IPBan" -Force -ErrorAction SilentlyContinue
+        $svcMsg = if ($uninstLang -eq "EN") {
+            "The IPBan protection Windows service is currently running.`n`nDo you ALSO want to stop the IPBan service?`n(Choose 'No' to keep the server protected in the background.)"
+        } else {
+            "Служба захисту Windows (IPBan) зараз працює.`n`nБажаєте ТАКОЖ зупинити службу IPBan?`n(Оберіть «Ні», щоб сервер залишався під захистом у фоні.)"
+        }
+        $svcTitle = if ($uninstLang -eq "EN") { "IPBan Protection Service" } else { "Служба захисту IPBan" }
+        $stopAns = [System.Windows.Forms.MessageBox]::Show(
+            $svcMsg,
+            $svcTitle,
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Question,
+            [System.Windows.Forms.MessageBoxDefaultButton]::Button2
+        )
+        if ($stopAns -eq [System.Windows.Forms.DialogResult]::Yes) {
+            Stop-Service -Name "IPBan" -Force -ErrorAction SilentlyContinue
+        }
     }
 } catch {}
 
@@ -1022,7 +1042,7 @@ try {
     }
 } catch {}
 
-# 5. Видалення запису автозавантаження
+# 5. Видалення запису автозавантаження (реєстр + Task Scheduler)
 try {
     $runHklm = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
     if (Test-Path $runHklm) {
@@ -1032,6 +1052,8 @@ try {
     if (Test-Path $runHkcu) {
         Remove-ItemProperty -Path $runHkcu -Name "IPBanControlCenter" -ErrorAction SilentlyContinue
     }
+    try { Unregister-ScheduledTask -TaskName "IPBanControlCenter_Autostart" -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+    & schtasks.exe /Delete /TN "IPBanControlCenter_Autostart" /F 2>$null | Out-Null
 } catch {}
 
 # 6. Видалення запису з «Встановлених програм Windows»
@@ -1086,7 +1108,7 @@ $doneTitle = if ($uninstLang -eq "EN") { "Uninstall Complete" } else { "Вида
         if (-not (Test-Path $regPath)) { New-Item -Path $regPath -Force | Out-Null }
         Set-ItemProperty -Path $regPath -Name "DisplayName" -Value "IPBan Manager & Control Center"
         Set-ItemProperty -Path $regPath -Name "DisplayIcon" -Value "$targetExe,0"
-        Set-ItemProperty -Path $regPath -Name "DisplayVersion" -Value "2.2.5"
+        Set-ItemProperty -Path $regPath -Name "DisplayVersion" -Value "2.3.0"
         Set-ItemProperty -Path $regPath -Name "Publisher" -Value "IPBan Community & Tooling"
         Set-ItemProperty -Path $regPath -Name "InstallLocation" -Value $targetDir
         Set-ItemProperty -Path $regPath -Name "UninstallString" -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$uninstallerPs1`""
@@ -1145,20 +1167,45 @@ $doneTitle = if ($uninstLang -eq "EN") { "Uninstall Complete" } else { "Вида
             Log-Step "  -> Ярлик створено для користувача: $shortcutStart"
         }
 
-        # 5. Автозавантаження (тільки для поточного користувача в HKCU)
-        # Обов'язково очищаємо HKLM Run, щоб програма НЕ стартувала в сторонніх RDP-юзерів!
-        $runHklm = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
-        if (Test-Path $runHklm) {
-            Remove-ItemProperty -Path $runHklm -Name "IPBanControlCenter" -ErrorAction SilentlyContinue
+        # 5. Автозавантаження через Task Scheduler з найвищими правами (HKCU Run блокується UAC для requireAdministrator)
+        # Обов'язково очищаємо застарілі записи з HKLM та HKCU Run
+        foreach ($rkPath in @("HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run")) {
+            if (Test-Path $rkPath) {
+                Remove-ItemProperty -Path $rkPath -Name "IPBanControlCenter" -ErrorAction SilentlyContinue
+            }
         }
 
+        $taskName = "IPBanControlCenter_Autostart"
         if ($chkAutostart.Checked) {
             $pbInstall.Value = 85
-            Log-Step "Налаштування автозавантаження Windows (тільки для поточного користувача)..."
-            $runHkcu = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
-            if (-not (Test-Path $runHkcu)) { New-Item -Path $runHkcu -Force | Out-Null }
-            Set-ItemProperty -Path $runHkcu -Name "IPBanControlCenter" -Value "`"$targetExe`" -tray" -Force
-            Log-Step "  -> Додано в HKCU Run (режим трею): $targetExe -tray"
+            Log-Step "Налаштування автозавантаження через Планувальник завдань (Task Scheduler, Highest)..."
+            $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            $taskCreated = $false
+            try {
+                Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+                $action = New-ScheduledTaskAction -Execute $targetExe -Argument "-tray" -WorkingDirectory $targetDir
+                $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
+                $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Highest
+                $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+                Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+                $taskCreated = $true
+                Log-Step "  -> Створено завдання '$taskName' для користувача ${currentUser}: `"$targetExe`" -tray"
+            } catch {
+                Log-Step "  -> Резервне створення через schtasks.exe..."
+                try {
+                    & schtasks.exe /Create /TN $taskName /SC ONLOGON /RL HIGHEST /F /TR "`"$targetExe`" -tray" 2>$null | Out-Null
+                    if ($LASTEXITCODE -eq 0) {
+                        $taskCreated = $true
+                        Log-Step "  -> Завдання '$taskName' успішно створено через schtasks.exe"
+                    }
+                } catch {}
+            }
+            if (-not $taskCreated) {
+                Log-Step "  -> Попередження: не вдалося зареєструвати завдання автозавантаження в Планувальнику"
+            }
+        } else {
+            try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+            & schtasks.exe /Delete /TN $taskName /F 2>$null | Out-Null
         }
 
         # 6. Служба IPBan

@@ -1,8 +1,8 @@
 ﻿{
     "AbuseIPDB":  {
-                      "ApiKey":  "75b9b570bd2627ab4a50f6fad8f1d89de49b80fc19cc1bcb25ef2d403e1",
+                      "ApiKey":  "",
                       "Confidence":  100,
-                      "Limit":  1000,
+                      "Limit":  500,
                       "AutoReport":  false
                   },
     "Protocols":  {

@@ -10,8 +10,8 @@ Add-Type -AssemblyName System.Windows.Forms
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $scriptDir) { $scriptDir = (Get-Location).Path }
 
-$appVersion = "2.2.5.0"
-$appDisplayVersion = "2.2.5"
+$appVersion = "2.3.0.0"
+$appDisplayVersion = "2.3.0"
 
 # ------------------------------------------------------------------------------
 # 0. Захист кодування: гарантований UTF-8 BOM для всіх .ps1 файлів
@@ -166,9 +166,10 @@ namespace IPBanControlCenter {
 
         [STAThread]
         static void Main(string[] args) {
-            bool createdNew = false;
-            using (var mutex = new System.Threading.Mutex(true, "Local\\IPBanControlCenter_Exe_SingleInstance", out createdNew)) {
-                if (!createdNew) {
+            try {
+                System.Threading.Mutex existingMutex = null;
+                if (System.Threading.Mutex.TryOpenExisting("Local\\IPBanGUI_ControlCenter_Instance", out existingMutex)) {
+                    if (existingMutex != null) { existingMutex.Dispose(); }
                     try {
                         using (var rk = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"SOFTWARE\IPBanControlCenter", false)) {
                             if (rk != null) {
@@ -186,30 +187,26 @@ namespace IPBanControlCenter {
                     } catch {}
                     return;
                 }
-                try {
-                    string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-                    string ps1 = Path.Combine(baseDir, "IPBanGUI.ps1");
+            } catch {}
 
-                // 1. Шукаємо поруч із .exe
-                if (!File.Exists(ps1)) {
-                    ps1 = Path.Combine(Environment.CurrentDirectory, "IPBanGUI.ps1");
-                }
+            try {
+                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                string ps1 = Path.Combine(baseDir, "IPBanGUI.ps1");
 
-                // 2. Шукаємо у стандартній папці встановлення Program Files
+                // 1. Шукаємо поруч із .exe або в поточній директорії
                 if (!File.Exists(ps1)) {
-                    string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-                    string defaultInstall = Path.Combine(pf, "IPBan Manager", "IPBanGUI.ps1");
-                    if (File.Exists(defaultInstall)) {
-                        ps1 = defaultInstall;
-                        baseDir = Path.GetDirectoryName(defaultInstall);
+                    string curPs1 = Path.Combine(Environment.CurrentDirectory, "IPBanGUI.ps1");
+                    if (File.Exists(curPs1)) {
+                        ps1 = curPs1;
+                        baseDir = Environment.CurrentDirectory;
                     }
                 }
 
-                // 3. Якщо ніде не знайдено, розпаковуємо вбудований скрипт у LocalAppData
+                // 2. Якщо поруч немає — розпаковуємо власний вбудований скрипт у версіоновану папку LocalAppData
                 if (!File.Exists(ps1) && !string.IsNullOrEmpty(EmbeddedPayload)) {
                     try {
                         string appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                        string targetFolder = Path.Combine(appData, "IPBanControlCenter");
+                        string targetFolder = Path.Combine(Path.Combine(appData, "IPBanControlCenter"), "v$appDisplayVersion");
                         Directory.CreateDirectory(targetFolder);
 
                         byte[] raw = Convert.FromBase64String(EmbeddedPayload);
@@ -222,6 +219,9 @@ namespace IPBanControlCenter {
                                 int len = br.ReadInt32();
                                 byte[] data = br.ReadBytes(len);
                                 string outPath = Path.Combine(targetFolder, name);
+                                if (name.Equals("settings.json", StringComparison.OrdinalIgnoreCase) && File.Exists(outPath)) {
+                                    continue;
+                                }
                                 File.WriteAllBytes(outPath, data);
                             }
                         }
@@ -234,6 +234,16 @@ namespace IPBanControlCenter {
                     } catch {}
                 }
 
+                // 3. Останній резерв: стандартна папка встановлення Program Files
+                if (!File.Exists(ps1)) {
+                    string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                    string defaultInstall = Path.Combine(pf, "IPBan Manager", "IPBanGUI.ps1");
+                    if (File.Exists(defaultInstall)) {
+                        ps1 = defaultInstall;
+                        baseDir = Path.GetDirectoryName(defaultInstall);
+                    }
+                }
+
                 if (!File.Exists(ps1)) {
                     MessageBox.Show("\u041D\u0435 \u0432\u0434\u0430\u043B\u043E\u0441\u044F \u0437\u043D\u0430\u0439\u0442\u0438 \u0430\u0431\u043E \u0440\u043E\u0437\u043F\u0430\u043A\u0443\u0432\u0430\u0442\u0438 IPBanGUI.ps1", "\u041F\u043E\u043C\u0438\u043B\u043A\u0430 \u0437\u0430\u043F\u0443\u0441\u043A\u0443", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return;
@@ -241,7 +251,17 @@ namespace IPBanControlCenter {
 
                 string extraArgs = "";
                 if (args != null && args.Length > 0) {
-                    extraArgs = " " + string.Join(" ", args);
+                    System.Text.StringBuilder sb = new System.Text.StringBuilder();
+                    foreach (string a in args) {
+                        if (string.IsNullOrEmpty(a)) continue;
+                        sb.Append(' ');
+                        if (a.IndexOf(' ') >= 0 || a.IndexOf('\t') >= 0) {
+                            sb.Append('"').Append(a.Replace("\"", "\\\"")).Append('"');
+                        } else {
+                            sb.Append(a);
+                        }
+                    }
+                    extraArgs = sb.ToString();
                 }
 
                 // Очищаємо застарілий глобальний автозапуск із HKLM, якщо він ще існує
@@ -276,7 +296,6 @@ namespace IPBanControlCenter {
             }
         }
     }
-}
 }
 "@
 
@@ -428,7 +447,7 @@ if ($cr2.Errors.Count -eq 0) {
     Copy-Item $launcherExe -Destination (Join-Path $relDir "IPBanControlCenter.exe") -Force
     Copy-Item $setupExe -Destination (Join-Path $relDir "Setup_IPBanGUI.exe") -Force
 
-    $zipPath = Join-Path $relDir "IPBanGUI-v2.2.5.zip"
+    $zipPath = Join-Path $relDir "IPBanGUI-v2.3.0.zip"
     if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $tempZipDir = Join-Path $env:TEMP ("zip_" + [Guid]::NewGuid().ToString("N"))
